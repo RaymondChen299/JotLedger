@@ -1,0 +1,301 @@
+// Unified ingest endpoint: POST /api/ingest (JSON or multipart) and GET /api/ai/usage.
+import {
+  json, errorResponse, readJson, pickCents, str, parseTags, normalizeOccurredAt, HttpError, base64ToBytes,
+} from '../utils.js';
+import { extractTransaction, getAiUsage, guessCategoryName } from '../ai.js';
+import {
+  canStoreBinary, putReceiptObject, makeReceiptRef, deleteReceiptObjects, normalizeMime,
+  ALLOWED_RECEIPT_MIME, MAX_RECEIPT_BYTES,
+} from '../storage.js';
+import { createTransaction, getTransactionFull, itemsFromBody } from './transactions.js';
+
+const MAX_AUDIO_BYTES = 10 * 1024 * 1024;
+
+const EXT_MIME = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', heic: 'image/heic', heif: 'image/heif',
+  pdf: 'application/pdf', m4a: 'audio/mp4', mp4: 'audio/mp4', aac: 'audio/aac', mp3: 'audio/mpeg', wav: 'audio/wav',
+  ogg: 'audio/ogg', flac: 'audio/flac', webm: 'audio/webm', caf: 'audio/x-caf',
+};
+
+function inferMime(declared, filename) {
+  let mime = normalizeMime(declared);
+  if (mime === 'audio/x-m4a' || mime === 'audio/m4a') mime = 'audio/mp4';
+  if (!mime || mime === 'application/octet-stream') {
+    const ext = /\.([A-Za-z0-9]+)$/.exec(filename || '')?.[1]?.toLowerCase();
+    mime = EXT_MIME[ext] || mime;
+  }
+  return mime;
+}
+
+const isFileLike = (v) => v && typeof v === 'object' && typeof v.arrayBuffer === 'function';
+const truthyFalse = (v) => v === false || v === 'false' || v === '0' || v === 0;
+
+/** Normalize JSON or multipart into { fields, files: [{ bytes, mime, filename, field }] }. */
+async function parseRequest(request) {
+  const ct = (request.headers.get('Content-Type') || '').toLowerCase();
+  const files = [];
+  let fields;
+  if (ct.includes('multipart/form-data')) {
+    const form = await request.formData();
+    fields = {};
+    for (const [k, v] of form.entries()) {
+      if (isFileLike(v)) {
+        if (v.size === 0) continue;
+        if (v.size > MAX_RECEIPT_BYTES) throw new HttpError(413, `${k} is too large (max 10 MB)`);
+        files.push({ field: k, bytes: new Uint8Array(await v.arrayBuffer()), mime: inferMime(v.type, v.name), filename: v.name || null });
+      } else {
+        fields[k] = v;
+      }
+    }
+  } else {
+    fields = await readJson(request);
+    for (const [field, mimeKey] of [['image', 'image_mime'], ['file', 'file_mime'], ['audio', 'audio_mime']]) {
+      const b64 = fields[`${field}_base64`];
+      if (typeof b64 === 'string' && b64) {
+        let bytes;
+        try {
+          bytes = base64ToBytes(b64.replace(/^data:[^,]*,/, ''));
+        } catch {
+          throw new HttpError(400, `${field}_base64 is not valid base64`);
+        }
+        if (bytes.length > MAX_RECEIPT_BYTES) throw new HttpError(413, `${field} is too large (max 10 MB)`);
+        files.push({ field, bytes, mime: inferMime(fields[mimeKey], fields[`${field}_filename`] || ''), filename: str(fields[`${field}_filename`], 200) });
+      }
+    }
+  }
+  return { fields, files };
+}
+
+function matchAccount(accounts, hint) {
+  const h = str(hint, 80)?.toLowerCase();
+  if (!h) return null;
+  const last4 = /(\d{4})(?!.*\d)/.exec(h)?.[1];
+  if (last4) {
+    const a = accounts.find((x) => x.last4 === last4);
+    if (a) return a;
+  }
+  const fuzzy = (v) => {
+    const s = (v || '').toLowerCase();
+    return s.length >= 2 && (h.includes(s) || s.includes(h));
+  };
+  return accounts.find((a) => (a.name || '').toLowerCase() === h)
+    || accounts.find((a) => fuzzy(a.name))
+    || accounts.find((a) => fuzzy(a.institution))
+    || null;
+}
+
+function matchCategory(categories, name, kind) {
+  const n = str(name, 80)?.toLowerCase();
+  if (!n) return null;
+  const pool = categories.filter((c) => c.kind === kind);
+  return pool.find((c) => c.name.toLowerCase() === n || (c.name_en || '').toLowerCase() === n)
+    || pool.find((c) => n.includes(c.name.toLowerCase()) || c.name.toLowerCase().includes(n)
+      || (c.name_en && (n.includes(c.name_en.toLowerCase()) || c.name_en.toLowerCase().includes(n))))
+    || null;
+}
+
+async function ingest(ctx) {
+  const { request, env, user } = ctx;
+  const { fields: f, files } = await parseRequest(request);
+  const notices = [];
+
+  // 1. Idempotency check first: duplicates never consume AI quota.
+  const idemKey = str(f.idempotency_key, 200);
+  if (idemKey) {
+    const ex = await env.DB.prepare('SELECT id FROM transactions WHERE user_id = ? AND idempotency_key = ?').bind(user.id, idemKey).first();
+    if (ex) return json({ duplicate: true, transaction: await getTransactionFull(env, user.id, ex.id) });
+  }
+
+  // 2. Classify uploaded media.
+  let audio = null;
+  let doc = null;
+  for (const file of files) {
+    if (file.mime.startsWith('audio/') || file.field === 'audio') {
+      if (!audio) audio = file;
+    } else if (!doc) {
+      doc = file;
+    }
+  }
+  if (audio && audio.bytes.length > MAX_AUDIO_BYTES) throw new HttpError(413, 'audio is too large (max 10 MB)');
+  if (doc && !ALLOWED_RECEIPT_MIME.includes(doc.mime)) throw new HttpError(415, `Unsupported file type: ${doc.mime || 'unknown'}`);
+  if (audio && !audio.mime.startsWith('audio/')) audio.mime = 'audio/mp4';
+
+  const text = str(f.text, 4000);
+  const hasMedia = !!(audio || doc);
+  const explicitAmount = pickCents(f, 'amount');
+  const explicitMerchant = str(f.merchant, 120);
+  const explicitSubtotal = pickCents(f, 'subtotal');
+  if (!text && !hasMedia && explicitAmount == null && explicitSubtotal == null) {
+    throw new HttpError(400, 'Provide at least one of: text, audio, image/file, or amount');
+  }
+
+  const [catRes, accRes] = await env.DB.batch([
+    env.DB.prepare('SELECT * FROM categories WHERE user_id = ? ORDER BY sort_order').bind(user.id),
+    env.DB.prepare('SELECT * FROM accounts WHERE user_id = ? AND archived = 0 ORDER BY is_default DESC, created_at').bind(user.id),
+  ]);
+  const categories = catRes.results;
+  const accounts = accRes.results;
+
+  // 3. AI / fallback extraction. Skipped when the caller already gave merchant + amount and only free text.
+  const needAi = hasMedia || (text && !(explicitMerchant && explicitAmount != null));
+  let parsed = null;
+  let aiUsed = false;
+  let aiNotice = null;
+  if (needAi) {
+    const r = await extractTransaction(env, user, {
+      text,
+      audio: audio && { bytes: audio.bytes, mime: audio.mime },
+      file: doc && { bytes: doc.bytes, mime: doc.mime },
+      categories,
+    });
+    parsed = r.parsed;
+    aiUsed = r.ai_used;
+    aiNotice = r.notice;
+  }
+  const P = parsed || {};
+
+  // 4. Merge: explicit caller fields always win over extracted ones.
+  const kind = f.kind === 'income' || f.kind === 'expense' ? f.kind : P.kind || 'expense';
+  const pick = (name) => {
+    const v = pickCents(f, name);
+    return v !== undefined ? v : P[`${name}_cents`] ?? null;
+  };
+  let occurredAt = null;
+  if (f.occurred_at) {
+    occurredAt = normalizeOccurredAt(f.occurred_at, user.timezone);
+    if (!occurredAt) throw new HttpError(400, 'occurred_at is not a valid date/time');
+  } else if (P.occurred_at) occurredAt = P.occurred_at;
+
+  const currency = (str(f.currency, 3) || P.currency || user.default_currency).toUpperCase();
+  const rate = f.exchange_rate ? Number(f.exchange_rate) : 1.0;
+  if (currency !== user.default_currency && !(f.exchange_rate && rate > 0)) {
+    notices.push(`币种 ${currency} 与默认币种 ${user.default_currency} 不同且未提供汇率，已按 1.0 记录，请在账单中修正。`);
+  }
+
+  let account = null;
+  if (f.account_id) {
+    account = accounts.find((a) => a.id === f.account_id);
+    if (!account) throw new HttpError(400, 'account_id not found');
+  } else {
+    account = matchAccount(accounts, f.card) || matchAccount(accounts, P.account_hint) || accounts.find((a) => a.is_default) || accounts[0] || null;
+  }
+
+  let category = null;
+  if (f.category_id) {
+    category = categories.find((c) => c.id === f.category_id);
+    if (!category) throw new HttpError(400, 'category_id not found');
+  } else {
+    category = matchCategory(categories, P.category_name, kind)
+      || matchCategory(categories, guessCategoryName(`${explicitMerchant || P.merchant || ''} ${text || ''}`, kind), kind)
+      || categories.find((c) => c.kind === kind && c.name_en === (kind === 'income' ? 'Other income' : 'Other'))
+      || null;
+  }
+
+  const amount = explicitAmount !== undefined && explicitAmount !== null ? explicitAmount : P.amount_cents ?? null;
+  const amountFromParser = !(explicitAmount !== undefined && explicitAmount !== null);
+  const lineItems = f.line_items !== undefined && f.line_items !== ''
+    ? itemsFromBody(typeof f.line_items === 'string' ? safeJson(f.line_items) : f.line_items)
+    : P.line_items || [];
+
+  const input = {
+    kind,
+    merchant: explicitMerchant || P.merchant || (hasMedia ? '待补充' : null),
+    description: str(f.description, 500) || P.description || null,
+    amount_cents: amount,
+    currency,
+    exchange_rate: rate > 0 ? rate : 1.0,
+    subtotal_cents: pick('subtotal'),
+    tax_cents: pick('tax'),
+    tax_label: str(f.tax_label, 60) || P.tax_label || (pick('tax') != null ? env.DEFAULT_TAX_LABEL || null : null),
+    tip_cents: pick('tip'),
+    discount_cents: pick('discount'),
+    account_id: account ? account.id : null,
+    category_id: category ? category.id : null,
+    payment_method: str(f.payment_method, 60) || P.payment_method || null,
+    occurred_at: occurredAt,
+    source: str(f.source, 30) || (audio ? 'voice' : doc ? 'receipt' : text ? 'text' : 'api'),
+    idempotency_key: idemKey,
+    tags: [...new Set([...parseTags(f.tags), ...(P.tags || [])])],
+    raw_input: str(text || P.transcript, 2000),
+    ai_confidence: parsed && (aiUsed || amountFromParser) ? P.confidence : null,
+    status: 'confirmed',
+    items: lineItems,
+  };
+
+  // Not enough to build a record?
+  const derivable = input.amount_cents == null && input.subtotal_cents != null;
+  if (input.amount_cents == null && !derivable) {
+    if (hasMedia) {
+      // Keep the receipt: save a pending draft the user can complete later.
+      input.amount_cents = 0;
+      input.status = 'pending';
+      notices.push('未能识别金额，已保存为「待确认」草稿，请在账单中补全。');
+    } else if (f.auto_save !== undefined && truthyFalse(f.auto_save)) {
+      /* draft preview below */
+    } else {
+      return json({ error: 'Could not determine an amount', draft: draftView(input), ai_used: aiUsed, ai_notice: aiNotice }, 422);
+    }
+  } else if (amountFromParser && parsed && P.confidence < 0.6) {
+    input.status = 'pending';
+    notices.push('解析置信度较低，已标记为「待确认」。');
+  }
+  if (!input.merchant) input.merchant = '未知商户';
+
+  if (f.auto_save !== undefined && truthyFalse(f.auto_save)) {
+    return json({ draft: draftView(input), ai_used: aiUsed, ai_notice: aiNotice, notices });
+  }
+
+  // 5. Persist receipt (R2 object or external pointer), then the transaction.
+  const receipts = [];
+  try {
+    if (doc) {
+      if (canStoreBinary(env)) {
+        receipts.push(await putReceiptObject(env, user.id, {
+          bytes: doc.bytes, mimeType: doc.mime, filename: doc.filename,
+          ocr: aiUsed ? { merchant: P.merchant, amount_cents: P.amount_cents, tax_cents: P.tax_cents, tip_cents: P.tip_cents, line_items: P.line_items } : null,
+        }));
+      } else {
+        notices.push('当前为外部存储模式（或未绑定 R2），小票文件未上传；仅保存识别结果。可通过 receipt_ref_type/receipt_ref_value 关联外部位置。');
+      }
+    }
+    const refType = str(f.receipt_ref_type, 30);
+    const refValue = str(f.receipt_ref_value, 2048);
+    if (refType || refValue) {
+      const ref = makeReceiptRef(user.id, refType, refValue);
+      if (!ref) throw new HttpError(400, 'Invalid receipt_ref_type / receipt_ref_value');
+      receipts.push(ref);
+    }
+    const { transaction, duplicate } = await createTransaction(env, user, input, { receipts });
+    if (duplicate) await deleteReceiptObjects(env, receipts);
+    return json({ transaction, duplicate, ai_used: aiUsed, ai_notice: aiNotice, notices }, duplicate ? 200 : 201);
+  } catch (e) {
+    await deleteReceiptObjects(env, receipts);
+    throw e;
+  }
+}
+
+function safeJson(s) {
+  try {
+    return JSON.parse(s);
+  } catch {
+    throw new HttpError(400, 'line_items must be valid JSON');
+  }
+}
+
+function draftView(i) {
+  const { items, ...rest } = i;
+  return { ...rest, line_items: items };
+}
+
+export async function handleIngestRoutes(ctx) {
+  const { request, url, env, user } = ctx;
+  if (url.pathname === '/api/ingest') {
+    if (request.method !== 'POST') return errorResponse(405, 'Use POST');
+    return ingest(ctx);
+  }
+  if (url.pathname === '/api/ai/usage') {
+    if (request.method !== 'GET') return errorResponse(405, 'Method not allowed');
+    return json(await getAiUsage(env, user.id));
+  }
+  return null;
+}

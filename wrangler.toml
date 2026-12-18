@@ -1,0 +1,33 @@
+name = "jotledger"
+main = "src/worker.js"
+compatibility_date = "2026-12-18"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[observability]
+enabled = true
+
+[triggers]
+crons = ["0 6 * * *"]
+
+# Placeholder IDs: replace with real ones from `wrangler d1 create jotledger_d1`.
+[[d1_databases]]
+binding = "DB"
+database_name = "jotledger_d1"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "RECEIPTS_BUCKET"
+bucket_name = "jotledger-receipts"
+
+[vars]
+AUTH_MODE = "single"
+DEFAULT_CURRENCY = "CAD"
+DEFAULT_TAX_LABEL = "GST 5%"
+DEFAULT_TIMEZONE = "America/Edmonton"
+GEMINI_MODEL = "gemini-2.5-flash"
+AI_DAILY_MAX_REQUESTS = "50"
+RECEIPT_STORAGE_MODE = "r2"
