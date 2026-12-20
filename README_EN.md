@@ -124,10 +124,19 @@ For `entra` mode also set `AUTH_MODE = "entra"` in `[vars]` and add `ENTRA_TENAN
 | `AUTH_MODE` | `single` | `single` / `entra` / `access` |
 | `DEFAULT_CURRENCY` / `DEFAULT_TIMEZONE` | `CAD` / `America/Edmonton` | Defaults for new users |
 | `DEFAULT_TAX_LABEL` | `GST 5%` | Used when a tax amount has no label |
-| `GEMINI_MODEL` | `gemini-2.5-flash` | Model name |
-| `AI_DAILY_MAX_REQUESTS` | `50` | Per-user daily (UTC) AI cap; beyond it the rule-based parser is used and `ai_notice` is returned |
+| `GEMINI_MODEL` | `gemini-3.8-flash` | Model name |
+| `AI_DAILY_MAX_REQUESTS` | `50` | Default primary-model quota per reset period for users who have not customised it; when exceeded the user's setting applies (stop, or switch to the backup model), otherwise the rule-based parser is used and `ai_notice` is returned |
+| `SETTINGS_ENCRYPTION_KEY` (secret) | — | Key for encrypting per-user Gemini API keys (SHA-256 → AES-256-GCM); falls back to `SESSION_SECRET`, else keys are stored as `plain:`. Changing it requires re-entering saved personal keys |
 | `RECEIPT_STORAGE_MODE` | `r2` | `r2` / `external` |
 | `SINGLE_USER_ID` / `SINGLE_USER_EMAIL` | `owner` / empty | Single-user identity |
+
+## AI settings & backups (Settings tab)
+
+- **Key rotation**: each user can save their own Gemini API key (AES-256-GCM at rest, only a masked hint like `AIza...x9Qf` is ever shown), rotate/clear it and test connectivity (consumes no quota). Without one, the server `GEMINI_API_KEY` is used.
+- **Models & quota**: primary/backup model (presets + custom), primary and backup quota, over-limit behaviour (`stop` or `fallback_model`), reset schedule (daily/weekly/monthly + hour + weekday/day + IANA timezone). Usage is persisted in D1 `ai_usage_periods` (survives deployments) with the last periods kept as history.
+- **Database backup (no secrets)**: `GET /api/export/database` → `jotledger-db-v1`; `POST /api/import/database` upserts strictly scoped to the caller's `user_id` (never deletes). Receipt image files live in R2 and are not included.
+- **Personal vault**: `POST /api/export/personal-vault` (`{passphrase?, include_ledger?}`) contains profile, AI settings with the decrypted key, and token metadata; with a passphrase it is PBKDF2-SHA256 (310k) + AES-256-GCM encrypted, otherwise plaintext. `POST /api/import/personal-vault` restores it (key re-encrypted at rest; wrong passphrase → 400).
+- These endpoints and `/api/settings/ai[/test]` reject Bearer API tokens (403); browser session / Access only.
 
 ## iOS Shortcuts
 
@@ -168,7 +177,7 @@ Actions: **Record Audio** → **Get Contents of URL**, body **Form**: `audio` = 
 
 ## API overview
 
-`/api/transactions` (`month|from|to|account_id|category_id|kind|q|limit|offset`) · `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/auth/{login,callback,logout,me}`.
+`/api/transactions` (`month|from|to|account_id|category_id|kind|q|limit|offset`) · `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`.
 
 ## Privacy & security
 

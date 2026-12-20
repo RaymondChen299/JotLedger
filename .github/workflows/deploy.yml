@@ -1,0 +1,159 @@
+name: Deploy JotLedger to Cloudflare Workers
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "public/**"
+      - "migrations/**"
+      - "wrangler.toml"
+      - "wrangler.toml.example"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-jotledger-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+
+      - name: Validate required secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID D1_DATABASE_ID; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Required repository secret is missing: ${name}"
+              exit 1
+            fi
+          done
+
+      - name: JS syntax check
+        run: |
+          set -euo pipefail
+          for f in src/*.js src/routes/*.js public/app.js public/sw.js; do
+            node --check "$f"
+          done
+
+      - name: Build ephemeral wrangler.ci.toml from secrets
+        env:
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          CUSTOM_DOMAIN: ${{ secrets.CUSTOM_DOMAIN }}
+          AUTH_MODE: ${{ secrets.AUTH_MODE }}
+          ACCESS_TEAM_DOMAIN: ${{ secrets.ACCESS_TEAM_DOMAIN }}
+          ACCESS_AUD: ${{ secrets.ACCESS_AUD }}
+          ENTRA_TENANT_ID: ${{ secrets.ENTRA_TENANT_ID }}
+          ENTRA_CLIENT_ID: ${{ secrets.ENTRA_CLIENT_ID }}
+          ENTRA_REDIRECT_URI: ${{ secrets.ENTRA_REDIRECT_URI }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, writeFileSync } from "node:fs";
+
+          const esc = (v) => JSON.stringify(String(v));
+          let toml = readFileSync("wrangler.toml.example", "utf8");
+
+          toml = toml.replace(
+            /database_id\s*=\s*"[^"]*"/,
+            `database_id = ${esc(process.env.D1_DATABASE_ID)}`
+          );
+
+          if (process.env.R2_BUCKET_NAME) {
+            toml = toml.replace(
+              /bucket_name\s*=\s*"[^"]*"/,
+              `bucket_name = ${esc(process.env.R2_BUCKET_NAME)}`
+            );
+          }
+
+          const customDomain = (process.env.CUSTOM_DOMAIN || "")
+            .trim()
+            .replace(/^https?:/i, "")
+            .replace(/^\/+/, "")
+            .replace(/\/+$/, "");
+
+          if (customDomain) {
+            const routeBlock = [
+              "workers_dev = false",
+              "preview_urls = false",
+              "",
+              "routes = [",
+              `  { pattern = ${esc(customDomain)}, custom_domain = true }`,
+              "]",
+            ].join("\n");
+            toml = toml.replace(
+              /(compatibility_date\s*=\s*"[^"]*")/,
+              `$1\n${routeBlock}`
+            );
+          }
+
+          if (!/^\[vars\]\s*$/m.test(toml)) {
+            toml = toml.trimEnd() + "\n\n[vars]\n";
+          }
+
+          const replaceOrAppendVar = (key, val) => {
+            if (!val) return;
+            const re = new RegExp(`^${key}\\s*=\\s*.*$`, "m");
+            if (re.test(toml)) {
+              toml = toml.replace(re, `${key} = ${esc(val)}`);
+            } else {
+              toml = toml.replace(/^\[vars\]\s*$/m, `[vars]\n${key} = ${esc(val)}`);
+            }
+          };
+
+          replaceOrAppendVar("AUTH_MODE", process.env.AUTH_MODE);
+          replaceOrAppendVar("ACCESS_TEAM_DOMAIN", process.env.ACCESS_TEAM_DOMAIN);
+          replaceOrAppendVar("ACCESS_AUD", process.env.ACCESS_AUD);
+          replaceOrAppendVar("ENTRA_TENANT_ID", process.env.ENTRA_TENANT_ID);
+          replaceOrAppendVar("ENTRA_CLIENT_ID", process.env.ENTRA_CLIENT_ID);
+          replaceOrAppendVar("ENTRA_REDIRECT_URI", process.env.ENTRA_REDIRECT_URI);
+          replaceOrAppendVar("GEMINI_MODEL", process.env.GEMINI_MODEL);
+
+          writeFileSync("wrangler.ci.toml", toml, "utf8");
+          NODE
+
+      - name: Apply remote D1 migrations (additive, preserves existing data)
+        env:
+          CI: "true"
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4 d1 migrations apply jotledger_d1 --remote --config wrangler.ci.toml
+
+      - name: Deploy JotLedger Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4 deploy --config wrangler.ci.toml
+
+      - name: Sync optional Worker secrets (only when provided)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SETTINGS_ENCRYPTION_KEY: ${{ secrets.SETTINGS_ENCRYPTION_KEY }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+          ENTRA_CLIENT_SECRET: ${{ secrets.ENTRA_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          for name in GEMINI_API_KEY SETTINGS_ENCRYPTION_KEY SESSION_SECRET ENTRA_CLIENT_SECRET; do
+            val="${!name:-}"
+            if [[ -n "$val" ]]; then
+              printf '%s' "$val" | npx --yes wrangler@4 secret put "$name" --config wrangler.ci.toml
+            fi
+          done

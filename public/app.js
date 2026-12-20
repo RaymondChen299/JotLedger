@@ -779,7 +779,7 @@ function openRuleDrawer(r) {
 const MODE_LABEL = { single: '单人模式', entra: 'Microsoft Entra SSO（多用户）', access: 'Cloudflare Access' };
 
 async function viewSettings(view) {
-  const [tokens, usage] = await Promise.all([api('/api/tokens'), api('/api/ai/usage')]);
+  const tokens = await api('/api/tokens');
   const me = S.me;
   const u = me.user || {};
   view.append(h('div', { class: 'card' }, h('h2', { text: '账号与认证' }),
@@ -795,13 +795,7 @@ async function viewSettings(view) {
       ? h('div', { class: 'notice', text: '单人模式没有登录页：请确保部署地址保密，或在前面加 Cloudflare Access / 改用 Entra 模式。' })
       : null));
 
-  const pct = usage.max ? Math.min(100, Math.round((usage.used / usage.max) * 100)) : 100;
-  const fill = h('i', {});
-  fill.style.width = `${pct}%`;
-  view.append(h('div', { class: 'card' }, h('h2', { text: '今日 AI 配额 (UTC)' }),
-    h('div', { class: 'row between' }, h('span', { text: `${usage.used} / ${usage.max} 次` }), h('span', { class: 'muted small', text: `剩余 ${usage.remaining}` })),
-    h('div', { class: 'bar' }, fill),
-    h('p', { class: 'small muted', text: usage.gemini_configured ? 'Gemini 已配置。额度用尽后自动使用规则解析。' : '未配置 GEMINI_API_KEY：当前使用规则解析（图片/语音需 Gemini）。' })));
+  await aiSettingsCards(view);
 
   const tokBox = h('div', { class: 'card' }, h('h2', { text: 'iOS 快捷指令 API Token' }),
     h('p', { class: 'small muted', text: `接口：POST ${location.origin}/api/ingest · Header: Authorization: Bearer <Token>` }));
@@ -829,6 +823,186 @@ async function viewSettings(view) {
   view.append(tokBox);
   view.append(h('p', { class: 'small muted', text: '记个账 JotLedger · 金额以整数分存储 · 数据仅属于你自己' }));
 }
+// ---------- AI 设置 / 备份 ----------
+const PRESET_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-4-hydrogen'];
+const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
+function modelPicker(label, value, blankLabel) {
+  const known = PRESET_MODELS.includes(value);
+  const opts = [...(blankLabel ? [['', blankLabel]] : []), ...PRESET_MODELS.map((m) => [m, m]), ['__custom', '自定义…']];
+  const select = sel(opts, value ? (known ? value : '__custom') : '');
+  const custom = h('input', { placeholder: '自定义模型名，如 gemini-3.8-flash', maxlength: 64, value: known ? '' : value || '' });
+  const sync = () => custom.classList.toggle('hidden', select.value !== '__custom');
+  select.addEventListener('change', sync);
+  sync();
+  return { el: field(label, h('div', {}, select, custom)), get: () => (select.value === '__custom' ? custom.value.trim() : select.value) };
+}
+
+function numInput(value, max) { return h('input', { type: 'number', inputmode: 'numeric', min: 0, max, step: 1, value: String(value) }); }
+
+async function downloadFrom(path, opts, fallbackName) {
+  const res = await fetch(path, { credentials: 'same-origin', ...opts });
+  if (!res.ok) {
+    let d = null;
+    try { d = await res.json(); } catch { /* non-JSON */ }
+    throw new Error((d && d.error) || res.statusText);
+  }
+  const m = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '');
+  const blob = await res.blob();
+  const a = h('a', { href: URL.createObjectURL(blob), download: m ? m[1] : fallbackName });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+function pickJsonFile(onload) {
+  const input = h('input', { type: 'file', accept: 'application/json,.json', class: 'hidden' });
+  input.addEventListener('change', () => guard(async () => {
+    const f = input.files && input.files[0];
+    input.remove();
+    if (!f) return;
+    let obj;
+    try { obj = JSON.parse(await f.text()); } catch { throw new Error('文件不是有效的 JSON'); }
+    await onload(obj);
+  }));
+  document.body.append(input);
+  input.click();
+}
+
+async function aiSettingsCards(view) {
+  const { settings: s, usage } = await api('/api/settings/ai');
+  const reload = () => render();
+
+  // --- Card 1: key + models ---
+  const keyStatus = s.has_user_key
+    ? `个人 Key ${s.key_hint || ''} · ${s.key_encrypted ? '已加密存储 (AES-256-GCM)' : '明文存储（服务端未配置加密密钥）'}`
+    : s.server_key_configured ? '使用服务端默认 Key' : '未配置 Key（使用规则解析）';
+  const keyInput = h('input', { type: 'password', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: s.has_user_key ? '输入新 Key 以轮换' : 'AIza… 粘贴你的 Gemini API Key' });
+  const primary = modelPicker('主模型', s.primary_model, null);
+  const backup = modelPicker('备用模型', s.fallback_model || '', '（不使用备用模型）');
+  const testOut = h('div', {});
+  view.append(h('div', { class: 'card' }, h('h2', { text: 'AI 密钥与模型配置' }),
+    row('当前 Key', keyStatus),
+    row('生效来源', { user: '个人 Key', server: '服务端默认 Key' }[s.key_source] || '无'),
+    field('Gemini API Key（保存后不再显示明文）', keyInput),
+    h('div', { class: 'btnrow' },
+      h('button', { class: 'btn', text: s.has_user_key ? '轮换 Key' : '保存 Key', onclick: () => guard(async () => {
+        if (!keyInput.value.trim()) { toast('请先输入 API Key'); return; }
+        await api('/api/settings/ai', { method: 'PUT', body: { gemini_api_key: keyInput.value.trim() } });
+        toast('Key 已保存'); reload();
+      }) }),
+      s.has_user_key ? h('button', { class: 'btn danger', text: '清除个人 Key', onclick: () => guard(async () => {
+        if (!confirm('清除个人 Key？之后将使用服务端默认 Key（如有）。')) return;
+        await api('/api/settings/ai', { method: 'PUT', body: { clear_api_key: true } });
+        toast('已清除'); reload();
+      }) }) : null),
+    h('div', { class: 'btnrow' }, h('button', { class: 'btn secondary', text: '测试连通性（不消耗额度）', onclick: () => guard(async () => {
+      clear(testOut);
+      const r = await api('/api/settings/ai/test', { method: 'POST' });
+      testOut.append(h('div', { class: r.ok ? 'notice ok' : 'notice', text: `${r.message} [${r.model}${r.status ? ` · HTTP ${r.status}` : ''}]` }));
+    }) })),
+    testOut,
+    primary.el, backup.el,
+    h('button', { class: 'btn block', text: '保存模型选择', onclick: () => guard(async () => {
+      await api('/api/settings/ai', { method: 'PUT', body: { primary_model: primary.get(), fallback_model: backup.get() } });
+      toast('模型已保存'); reload();
+    }) })));
+
+  // --- Card 2: quota ---
+  const pct = usage.max ? Math.min(100, Math.round((usage.used / usage.max) * 100)) : 100;
+  const fill = h('i', {});
+  fill.style.width = `${pct}%`;
+  const qLimit = numInput(s.quota_limit, 1000000);
+  const qAction = sel([['stop', '停止并提示超量'], ['fallback_model', '切换备用模型']], s.quota_action);
+  const fbLimit = numInput(s.fallback_quota_limit, 1000000);
+  const fbWrap = field('备用模型额度上限', fbLimit);
+  const period = sel([['daily', '每日'], ['weekly', '每周'], ['monthly', '每月']], s.quota_reset_period);
+  const hour = sel(Array.from({ length: 24 }, (_, i) => [i, `${String(i).padStart(2, '0')}:00`]), s.quota_reset_hour);
+  const day = h('select', {});
+  const dayWrap = field('刷新日', day);
+  const tz = h('input', { value: s.quota_reset_tz, placeholder: 'America/Edmonton', autocapitalize: 'off', spellcheck: 'false' });
+  const fillDay = (keep) => {
+    clear(day);
+    const weekly = period.value === 'weekly';
+    const opts = weekly ? WEEKDAYS.map((t, i) => [i + 1, t]) : Array.from({ length: 28 }, (_, i) => [i + 1, `${i + 1} 日`]);
+    const want = Math.min(keep, weekly ? 7 : 28);
+    for (const [v, t] of opts) day.append(h('option', { value: v, text: t, selected: Number(v) === want }));
+    dayWrap.classList.toggle('hidden', period.value === 'daily');
+  };
+  fillDay(s.quota_reset_day);
+  period.addEventListener('change', () => fillDay(1));
+  const syncAction = () => fbWrap.classList.toggle('hidden', qAction.value !== 'fallback_model');
+  qAction.addEventListener('change', syncAction);
+  syncAction();
+
+  const hist = h('div', {});
+  for (const p of usage.history || []) {
+    hist.append(h('div', { class: 'row between small', style: 'margin-bottom:4px' },
+      h('span', { class: 'muted ellipsis', text: p.period_key }),
+      h('span', { text: `主 ${p.primary_used} · 备 ${p.fallback_used}${p.last_model ? ` · ${p.last_model}` : ''}` })));
+  }
+  if (!(usage.history || []).length) hist.append(h('p', { class: 'muted small', text: '暂无用量记录' }));
+
+  view.append(h('div', { class: 'card' }, h('h2', { text: 'AI 额度与刷新轮换' }),
+    h('div', { class: 'row between' }, h('span', { text: `本周期主模型 ${usage.used} / ${usage.max} 次` }), h('span', { class: 'muted small', text: `剩余 ${usage.remaining}` })),
+    h('div', { class: 'bar' }, fill),
+    usage.fallback_max ? h('div', { class: 'small muted', text: `备用模型 ${usage.fallback_used} / ${usage.fallback_max} 次` }) : null,
+    h('div', { class: 'small muted', style: 'margin:6px 0 10px', text: `下次刷新：${new Date(usage.next_reset_at).toLocaleString()} · 周期 ${usage.period_key}` }),
+    field('主模型额度上限（次/周期）', qLimit),
+    field('超限后行为', qAction),
+    fbWrap,
+    field('刷新周期', period),
+    dayWrap,
+    field('刷新小时', hour),
+    field('时区（IANA）', tz),
+    h('button', { class: 'btn block', text: '保存额度设置', onclick: () => guard(async () => {
+      await api('/api/settings/ai', { method: 'PUT', body: {
+        quota_limit: Number(qLimit.value), quota_action: qAction.value, fallback_quota_limit: Number(fbLimit.value),
+        quota_reset_period: period.value, quota_reset_hour: Number(hour.value),
+        quota_reset_day: Number(day.value || 1), quota_reset_tz: tz.value.trim(),
+      } });
+      toast('额度设置已保存'); reload();
+    }) }),
+    h('h2', { style: 'margin-top:14px', text: '最近周期用量' }), hist,
+    h('p', { class: 'small muted', text: '用量持久保存在数据库，重新部署不会清零。超额或失败时自动降级为规则解析，不会阻塞记账。' })));
+
+  // --- Card 3: backup / vault ---
+  const pass = h('input', { type: 'password', autocomplete: 'new-password', placeholder: '留空 = 明文导出（含 API Key）' });
+  const withLedger = h('input', { type: 'checkbox' });
+  view.append(h('div', { class: 'card' }, h('h2', { text: '数据导出与个人密钥保险库' }),
+    h('h3', { class: 'small', text: '① 数据库备份（不含任何密钥）' }),
+    h('p', { class: 'small muted', text: '账户、分类、账单、明细、小票指针、周期规则、预算与 AI 用量。小票图片文件本身在 R2，不在备份内。' }),
+    h('div', { class: 'btnrow' },
+      h('button', { class: 'btn secondary', text: '导出数据库', onclick: () => guard(async () => {
+        await downloadFrom('/api/export/database', {}, 'jotledger-db.json'); toast('已导出');
+      }) }),
+      h('button', { class: 'btn secondary', text: '导入恢复', onclick: () => pickJsonFile(async (obj) => {
+        if (!confirm('导入将按 ID 写入/覆盖你自己的同 ID 数据（不会删除现有数据）。继续？')) return;
+        const r = await api('/api/import/database', { method: 'POST', body: obj });
+        toast(`已导入 ${Object.values(r.imported).reduce((a, b) => a + b, 0)} 行`); render();
+      }) })),
+    h('h3', { class: 'small', style: 'margin-top:16px', text: '② 个人数据与密钥保险库' }),
+    h('p', { class: 'small muted', text: '包含个人资料、AI 设置与 API Key、Token 元数据（Token 明文无法找回）。设置密码后以 PBKDF2 + AES-256-GCM 加密。' }),
+    field('保险库密码（导出加密 / 导入解密）', pass),
+    h('label', { class: 'row small', style: 'margin-bottom:8px' }, withLedger, h('span', { text: '同时包含完整账本数据' })),
+    h('div', { class: 'btnrow' },
+      h('button', { class: 'btn secondary', text: '导出保险库', onclick: () => guard(async () => {
+        const p = pass.value;
+        if (!p && !confirm('未设置密码：文件将以明文保存你的 API Key。确定继续？')) return;
+        await downloadFrom('/api/export/personal-vault', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ passphrase: p, include_ledger: withLedger.checked }),
+        }, 'jotledger-vault.json');
+        toast(p ? '已加密导出' : '已明文导出，请妥善保管');
+      }) }),
+      h('button', { class: 'btn secondary', text: '导入恢复', onclick: () => pickJsonFile(async (obj) => {
+        if (!confirm('导入将恢复 AI 设置（含 Key）、个人资料及可选账本数据。继续？')) return;
+        await api('/api/import/personal-vault', { method: 'POST', body: { vault: obj, passphrase: pass.value } });
+        toast('保险库已恢复'); render();
+      }) }))));
+}
+
 function row(k, v) {
   return h('div', { class: 'row between', style: 'margin-bottom:6px' }, h('span', { class: 'muted', text: k }), h('span', { class: 'ellipsis', text: v || '-' }));
 }

@@ -23,5 +23,8 @@ ENTRA_REDIRECT_URI=http://localhost:8787/api/auth/callback
 # --- Session cookie HMAC key (entra mode). Generate: openssl rand -hex 32 ---
 SESSION_SECRET=replace-with-a-long-random-string
 
+# --- AES-256-GCM key for per-user Gemini API keys stored in D1 (falls back to SESSION_SECRET). Generate: openssl rand -hex 32 ---
+SETTINGS_ENCRYPTION_KEY=replace-with-a-long-random-string
+
 # --- Receipt storage: r2 | external ---
 RECEIPT_STORAGE_MODE=r2

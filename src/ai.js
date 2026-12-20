@@ -1,36 +1,177 @@
 // Multimodal transaction extraction (Gemini REST + Structured JSON Output) with a deterministic fallback.
-import { toCents, normalizeOccurredAt, parseTags, bytesToBase64, nowIso, utcToday, todayInTz, addDays, str } from './utils.js';
+import { toCents, normalizeOccurredAt, parseTags, bytesToBase64, nowIso, todayInTz, addDays, str, localParts } from './utils.js';
+import { openApiKey } from './crypto.js';
 
 const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models';
 const GEMINI_TIMEOUT_MS = 30_000;
 
-// ---------- Daily quota (UTC date, per user) ----------
+// ---------- Per-user settings, quota periods, usage ----------
+
+export const DEFAULT_PRIMARY_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+const ERROR_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.6-flash'];
+const MS_HOUR = 3_600_000;
+const MS_DAY = 86_400_000;
 
 export function aiDailyMax(env) {
   const n = parseInt(env.AI_DAILY_MAX_REQUESTS, 10);
   return Number.isNaN(n) ? 50 : Math.max(0, n);
 }
 
-export async function getAiUsage(env, userId) {
-  const date = utcToday();
-  const row = await env.DB.prepare('SELECT used_requests FROM ai_usage_daily WHERE date_utc = ? AND user_id = ?')
-    .bind(date, userId).first();
-  const used = row ? row.used_requests : 0;
-  const max = aiDailyMax(env);
-  return { date_utc: date, used, max, remaining: Math.max(0, max - used), gemini_configured: !!env.GEMINI_API_KEY };
+export async function loadAiSettings(env, userId) {
+  return (await env.DB.prepare('SELECT * FROM user_ai_settings WHERE user_id = ?').bind(userId).first()) || null;
 }
 
-/** Atomically consume one request. Returns false when the daily cap is reached. */
-async function consumeAiQuota(env, userId) {
-  const max = aiDailyMax(env);
-  if (max <= 0) return false;
-  const now = nowIso();
+/** Merge a (possibly missing) settings row with env defaults. */
+export function effectiveSettings(env, row) {
+  return {
+    primary_model: (row && row.primary_model) || env.GEMINI_MODEL || DEFAULT_PRIMARY_MODEL,
+    primary_model_custom: !!(row && row.primary_model),
+    fallback_model: row ? row.fallback_model || null : DEFAULT_FALLBACK_MODEL,
+    quota_limit: row ? row.quota_limit : aiDailyMax(env),
+    fallback_quota_limit: row ? row.fallback_quota_limit : 50,
+    quota_action: row ? row.quota_action : 'stop',
+    quota_reset_period: row ? row.quota_reset_period : 'daily',
+    quota_reset_hour: row ? row.quota_reset_hour : 0,
+    quota_reset_day: row ? row.quota_reset_day : 1,
+    quota_reset_tz: row ? row.quota_reset_tz : env.DEFAULT_TIMEZONE || 'America/Edmonton',
+  };
+}
+
+/** Active key: the user's own (decrypted) key, else the server default env.GEMINI_API_KEY. */
+export async function resolveActiveKey(env, row) {
+  if (row && row.gemini_api_key_enc) {
+    const k = await openApiKey(env, row.gemini_api_key_enc);
+    if (k) return { key: k, source: 'user' };
+    console.log(JSON.stringify({ level: 'warn', msg: 'user api key not decryptable; using server key if any' }));
+  }
+  if (env.GEMINI_API_KEY) return { key: env.GEMINI_API_KEY, source: 'server' };
+  return { key: null, source: null };
+}
+
+function tzOffsetMs(instantMs, tz) {
+  const p = localParts(new Date(instantMs), tz);
+  return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - Math.floor(instantMs / 1000) * 1000;
+}
+
+/** Convert wall-clock time (as pseudo-UTC ms) in `tz` to a real instant (ms). */
+function wallToInstant(wallMs, tz) {
+  const t = wallMs - tzOffsetMs(wallMs, tz);
+  return wallMs - tzOffsetMs(t, tz);
+}
+
+/**
+ * Deterministic quota period for the reset schedule, computed on wall-clock fields in the IANA timezone.
+ * Returns { period_key, started_at, next_reset_at }.
+ */
+export function computePeriod(cfg, now = new Date()) {
+  const tz = cfg.quota_reset_tz;
+  const p = localParts(now, tz);
+  const y = +p.year, m = +p.month, d = +p.day;
+  const L = Date.UTC(y, m - 1, d, +p.hour, +p.minute, +p.second);
+  const H = cfg.quota_reset_hour;
+  const D = cfg.quota_reset_day;
+  const dayStart = Date.UTC(y, m - 1, d);
+  let start, next;
+  if (cfg.quota_reset_period === 'weekly') {
+    const wd = new Date(dayStart).getUTCDay() || 7;
+    start = dayStart - ((wd - D + 7) % 7) * MS_DAY + H * MS_HOUR;
+    if (start > L) start -= 7 * MS_DAY;
+    next = start + 7 * MS_DAY;
+  } else if (cfg.quota_reset_period === 'monthly') {
+    start = Date.UTC(y, m - 1, D, H);
+    if (start > L) start = Date.UTC(y, m - 2, D, H);
+    const sd = new Date(start);
+    next = Date.UTC(sd.getUTCFullYear(), sd.getUTCMonth() + 1, D, H);
+  } else {
+    start = dayStart + H * MS_HOUR;
+    if (start > L) start -= MS_DAY;
+    next = start + MS_DAY;
+  }
+  return {
+    period_key: `${cfg.quota_reset_period}:${new Date(start).toISOString().slice(0, 13)}`,
+    started_at: new Date(wallToInstant(start, tz)).toISOString(),
+    next_reset_at: new Date(wallToInstant(next, tz)).toISOString(),
+  };
+}
+
+/** Rich current-period usage + last 10 periods. Never exposes the key. */
+export async function getAiUsage(env, userId) {
+  const row = await loadAiSettings(env, userId);
+  const eff = effectiveSettings(env, row);
+  const period = computePeriod(eff);
+  const [cur, hist] = await env.DB.batch([
+    env.DB.prepare('SELECT primary_used, fallback_used, last_model FROM ai_usage_periods WHERE period_key = ? AND user_id = ?').bind(period.period_key, userId),
+    env.DB.prepare(
+      'SELECT period_key, primary_used, fallback_used, last_model, updated_at FROM ai_usage_periods WHERE user_id = ? ORDER BY updated_at DESC LIMIT 10'
+    ).bind(userId),
+  ]);
+  const c = cur.results[0] || { primary_used: 0, fallback_used: 0, last_model: null };
+  const { source } = await resolveActiveKey(env, row);
+  return {
+    period_key: period.period_key,
+    period_started_at: period.started_at,
+    next_reset_at: period.next_reset_at,
+    used: c.primary_used,
+    max: eff.quota_limit,
+    remaining: Math.max(0, eff.quota_limit - c.primary_used),
+    fallback_used: c.fallback_used,
+    fallback_max: eff.fallback_quota_limit,
+    fallback_remaining: Math.max(0, eff.fallback_quota_limit - c.fallback_used),
+    last_model: c.last_model,
+    primary_model: eff.primary_model,
+    fallback_model: eff.fallback_model,
+    quota_action: eff.quota_action,
+    gemini_configured: !!source,
+    key_source: source,
+    history: hist.results,
+  };
+}
+
+/** Atomically consume one request from the primary or fallback counter. False when the cap is reached. */
+async function consumeQuota(env, userId, periodKey, kind, limit, model) {
+  if (limit <= 0) return false;
+  const col = kind === 'fallback' ? 'fallback_used' : 'primary_used';
+  const p0 = kind === 'fallback' ? 0 : 1;
+  const f0 = kind === 'fallback' ? 1 : 0;
   const row = await env.DB.prepare(
-    `INSERT INTO ai_usage_daily (date_utc, user_id, used_requests, updated_at) VALUES (?, ?, 1, ?)
-     ON CONFLICT (date_utc, user_id) DO UPDATE SET used_requests = used_requests + 1, updated_at = excluded.updated_at
-     WHERE used_requests < ? RETURNING used_requests`
-  ).bind(utcToday(), userId, now, max).first();
+    `INSERT INTO ai_usage_periods (period_key, user_id, primary_used, fallback_used, last_model, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT (period_key, user_id) DO UPDATE SET ${col} = ${col} + 1, last_model = excluded.last_model, updated_at = excluded.updated_at
+     WHERE ${col} < ? RETURNING ${col} AS used`
+  ).bind(periodKey, userId, p0, f0, model, nowIso(), limit).first();
   return !!row;
+}
+
+async function recordModelUsed(env, userId, periodKey, model) {
+  try {
+    await env.DB.prepare('UPDATE ai_usage_periods SET last_model = ? WHERE period_key = ? AND user_id = ?').bind(model, periodKey, userId).run();
+  } catch { /* best effort */ }
+}
+
+/** "Test API Key": models.get with the active key + primary model. Does NOT consume quota. */
+export async function testGeminiConnection(env, user) {
+  const row = await loadAiSettings(env, user.id);
+  const eff = effectiveSettings(env, row);
+  const { key, source } = await resolveActiveKey(env, row);
+  if (!key) return { ok: false, error: 'NO_KEY', message: '未配置 API Key。No API key configured.', key_source: null, model: eff.primary_model };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15_000);
+  try {
+    const res = await fetch(`${GEMINI_ENDPOINT}/${encodeURIComponent(eff.primary_model)}`, {
+      headers: { 'x-goog-api-key': key }, signal: ctrl.signal,
+    });
+    const status = res.status;
+    const base = { ok: res.ok, status, key_source: source, model: eff.primary_model };
+    if (res.ok) return { ...base, message: '连接成功。Connection OK.' };
+    const msg = status === 400 || status === 401 || status === 403 ? 'Key 无效或无权限。Invalid key or permission denied.'
+      : status === 404 ? '模型不存在或不可用。Model not found or unavailable.'
+      : status === 429 ? '被限流。Rate limited.' : `上游错误 HTTP ${status}。Upstream error.`;
+    return { ...base, error: 'UPSTREAM', message: msg };
+  } catch {
+    return { ok: false, error: 'NETWORK', message: '无法连接 Gemini（超时或网络错误）。Network error or timeout.', key_source: source, model: eff.primary_model };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ---------- Gemini ----------
@@ -90,7 +231,7 @@ function systemPrompt(ctx) {
   ].join('\n');
 }
 
-async function callGemini(env, ctx, { text, audio, file }) {
+async function callGemini(apiKey, models, ctx, { text, audio, file }) {
   const parts = [];
   if (text) parts.push({ text: `User text:\n${text}` });
   if (audio) parts.push({ inlineData: { mimeType: audio.mime, data: bytesToBase64(audio.bytes) } });
@@ -98,31 +239,45 @@ async function callGemini(env, ctx, { text, audio, file }) {
   if (audio && !text) parts.push({ text: 'Transcribe the recording and extract the record.' });
   if (file && !text) parts.push({ text: 'Extract the record from this receipt.' });
 
-  const model = env.GEMINI_MODEL || 'gemini-2.5-flash';
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), GEMINI_TIMEOUT_MS);
-  try {
-    const res = await fetch(`${GEMINI_ENDPOINT}/${encodeURIComponent(model)}:generateContent`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt(ctx) }] },
-        contents: [{ role: 'user', parts }],
-        generationConfig: { responseMimeType: 'application/json', responseSchema: RESPONSE_SCHEMA, temperature: 0.1 },
-      }),
-      signal: ctrl.signal,
-    });
-    if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
-    const data = await res.json();
-    const out = (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
-    if (!out) throw new Error('Gemini returned empty content');
-    let obj = JSON.parse(out);
-    if (Array.isArray(obj)) obj = obj[0];
-    if (!obj || typeof obj !== 'object') throw new Error('Gemini returned non-object JSON');
-    return obj;
-  } finally {
-    clearTimeout(timer);
+  const RETRYABLE = new Set([403, 404, 429, 503]);
+  let lastErr;
+  for (const model of models) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), GEMINI_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${GEMINI_ENDPOINT}/${encodeURIComponent(model)}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt(ctx) }] },
+          contents: [{ role: 'user', parts }],
+          generationConfig: { responseMimeType: 'application/json', responseSchema: RESPONSE_SCHEMA, temperature: 0.1 },
+        }),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) {
+        if (RETRYABLE.has(res.status) && model !== models[models.length - 1]) {
+          console.log(JSON.stringify({ level: 'warn', msg: 'gemini model fallback', status: res.status, model }));
+          lastErr = new Error(`Gemini HTTP ${res.status}`);
+          continue;
+        }
+        throw new Error(`Gemini HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      const out = (data.candidates?.[0]?.content?.parts || [])
+        .filter((p) => !p.thought && typeof p.text === 'string')
+        .map((p) => p.text)
+        .join('');
+      if (!out) throw new Error('Gemini returned empty content');
+      let obj = JSON.parse(out);
+      if (Array.isArray(obj)) obj = obj[0];
+      if (!obj || typeof obj !== 'object') throw new Error('Gemini returned non-object JSON');
+      return { obj, model };
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  throw lastErr || new Error('Gemini: no model available');
 }
 
 const absCents = (v) => {
@@ -329,23 +484,46 @@ export async function extractTransaction(env, user, { text, audio, file, categor
     notice,
   });
 
-  if (!env.GEMINI_API_KEY) {
-    return fallback({ code: 'AI_NOT_CONFIGURED', message: '未配置 GEMINI_API_KEY，已使用规则解析。Gemini not configured; used rule-based parser.' });
+  const row = await loadAiSettings(env, user.id);
+  const eff = effectiveSettings(env, row);
+  const { key } = await resolveActiveKey(env, row);
+  if (!key) {
+    return fallback({ code: 'AI_NOT_CONFIGURED', message: '未配置 Gemini API Key，已使用规则解析。Gemini not configured; used rule-based parser.' });
   }
-  if (!(await consumeAiQuota(env, user.id))) {
-    const max = aiDailyMax(env);
+
+  const period = computePeriod(eff);
+  let models;
+  let notice = null;
+  let modelUsed;
+  if (await consumeQuota(env, user.id, period.period_key, 'primary', eff.quota_limit, eff.primary_model)) {
+    models = [...new Set([eff.primary_model, ...ERROR_FALLBACK_MODELS])];
+    modelUsed = eff.primary_model;
+  } else if (
+    eff.quota_action === 'fallback_model' && eff.fallback_model &&
+    (await consumeQuota(env, user.id, period.period_key, 'fallback', eff.fallback_quota_limit, eff.fallback_model))
+  ) {
+    models = [...new Set([eff.fallback_model, ...ERROR_FALLBACK_MODELS])];
+    modelUsed = eff.fallback_model;
+    notice = {
+      code: 'AI_FALLBACK_MODEL',
+      message: `主模型额度已用尽，本次使用备用模型 ${eff.fallback_model}（下次刷新 ${period.next_reset_at}）。Primary quota exhausted; used backup model ${eff.fallback_model}.`,
+    };
+  } else {
     return fallback({
-      code: 'AI_DAILY_LIMIT',
-      message: `今日 AI 解析次数已达上限（${max} 次），已使用规则解析；图片/语音请手动补全。Daily AI limit (${max}) reached; used rule-based parser.`,
+      code: 'AI_QUOTA_EXCEEDED',
+      next_reset_at: period.next_reset_at,
+      message: `本周期 AI 额度已用尽，已使用规则解析；图片/语音请手动补全。下次刷新：${period.next_reset_at}。AI quota exhausted; used rule-based parser. Next reset: ${period.next_reset_at}.`,
     });
   }
   try {
-    const raw = await callGemini(
-      env,
+    const { obj, model } = await callGemini(
+      key,
+      models,
       { tz, today, defaultCurrency, categoryNames: categories.filter((c) => c.kind === 'expense' || c.kind === 'income').map((c) => c.name) },
       { text, audio, file }
     );
-    return { parsed: normalizeParsed(raw, { tz, defaultCurrency }), ai_used: true, notice: null };
+    if (model !== modelUsed) await recordModelUsed(env, user.id, period.period_key, model);
+    return { parsed: normalizeParsed(obj, { tz, defaultCurrency }), ai_used: true, notice };
   } catch (e) {
     console.log(JSON.stringify({ level: 'warn', msg: 'gemini failed', err: String(e && e.message) }));
     return fallback({ code: 'AI_ERROR', message: 'AI 解析失败，已使用规则解析。AI parsing failed; used rule-based parser.' });

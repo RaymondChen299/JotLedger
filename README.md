@@ -124,10 +124,19 @@ wrangler deploy
 | `AUTH_MODE` | `single` | `single` / `entra` / `access` |
 | `DEFAULT_CURRENCY` / `DEFAULT_TIMEZONE` | `CAD` / `America/Edmonton` | 新用户默认值 |
 | `DEFAULT_TAX_LABEL` | `GST 5%` | 有税额但未给税种时使用 |
-| `GEMINI_MODEL` | `gemini-2.5-flash` | 模型名 |
-| `AI_DAILY_MAX_REQUESTS` | `50` | 每用户每日（UTC）AI 解析次数上限；超限自动降级为规则解析并返回 `ai_notice` |
+| `GEMINI_MODEL` | `gemini-3.8-flash` | 模型名 |
+| `AI_DAILY_MAX_REQUESTS` | `50` | 用户尚未自定义时的默认主模型额度（每个刷新周期）；超限按用户设置停止或切换备用模型，否则降级为规则解析并返回 `ai_notice` |
+| `SETTINGS_ENCRYPTION_KEY`（secret） | — | 加密用户个人 Gemini Key 的密钥（SHA-256 → AES-256-GCM）；缺省回退 `SESSION_SECRET`，都没有则以 `plain:` 存储。更换后已保存的个人 Key 需重新录入 |
 | `RECEIPT_STORAGE_MODE` | `r2` | `r2` / `external` |
 | `SINGLE_USER_ID` / `SINGLE_USER_EMAIL` | `owner` / 空 | 单人模式身份 |
+
+## AI 设置与备份（设置页）
+
+- **密钥轮换**：每个用户可保存自己的 Gemini API Key（AES-256-GCM 加密入库，只显示脱敏提示如 `AIza...x9Qf`），可轮换 / 清除 / 一键测试连通性（不消耗额度）；未设置则使用服务端 `GEMINI_API_KEY`。
+- **模型与额度**：主模型 / 备用模型（预设 + 自定义）、主额度与备用额度、超限后行为（`停止并提示超量` 或 `切换备用模型`）、刷新周期（每日 / 每周 / 每月 + 小时 + 周几或日期 + IANA 时区）。用量持久化在 D1 `ai_usage_periods`，重新部署不清零，并保留最近周期记录。
+- **数据库备份（不含密钥）**：`GET /api/export/database` → `jotledger-db-v1`；`POST /api/import/database` 按 `user_id` 隔离地 upsert（不删除已有数据）。小票图片在 R2，不含在备份内。
+- **个人保险库**：`POST /api/export/personal-vault`（`{passphrase?, include_ledger?}`）含个人资料、AI 设置与解密后的 Key、Token 元数据；设置密码时为 PBKDF2-SHA256（310k）+ AES-256-GCM 加密，留空则明文。`POST /api/import/personal-vault` 恢复（Key 重新加密入库，密码错误返回 400）。
+- 以上接口与 `/api/settings/ai[/test]` 一律拒绝 Bearer API Token（403），只允许浏览器会话 / Access。
 
 ## iOS 快捷指令
 
@@ -168,7 +177,7 @@ wrangler deploy
 
 ## API 速览
 
-`/api/transactions`（`month|from|to|account_id|category_id|kind|q|limit|offset`）· `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/auth/{login,callback,logout,me}`。
+`/api/transactions`（`month|from|to|account_id|category_id|kind|q|limit|offset`）· `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`。
 
 ## 隐私与安全
 

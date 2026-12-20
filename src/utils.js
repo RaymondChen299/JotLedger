@@ -27,9 +27,9 @@ export class HttpError extends Error {
 
 const MAX_JSON_BYTES = 1024 * 1024;
 
-export async function readJson(request) {
+export async function readJson(request, maxBytes = MAX_JSON_BYTES) {
   const text = await request.text();
-  if (text.length > MAX_JSON_BYTES) throw new HttpError(413, 'JSON body too large');
+  if (text.length > maxBytes) throw new HttpError(413, 'JSON body too large');
   if (!text.trim()) return {};
   try {
     const v = JSON.parse(text);

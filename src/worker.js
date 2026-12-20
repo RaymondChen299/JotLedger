@@ -5,10 +5,12 @@ import { handleReceiptRoutes } from './storage.js';
 import { handleIngestRoutes } from './routes/ingest.js';
 import { handleTransactionRoutes } from './routes/transactions.js';
 import { handleAccountRoutes } from './routes/accounts.js';
+import { handleSettingsRoutes } from './routes/settings.js';
 import { handleRecurringRoutes, processDueRecurringRules } from './routes/recurring.js';
 
 const ROUTES = [
   handleTokenRoutes,
+  handleSettingsRoutes,
   handleIngestRoutes,
   handleTransactionRoutes,
   handleAccountRoutes,
