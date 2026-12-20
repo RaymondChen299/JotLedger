@@ -38,7 +38,7 @@ flowchart LR
   end
   W --> D1
   W --> R2
-  CRON -->|scheduled()| W
+  CRON -->|"scheduled()"| W
   W -->|generateContent| G["Gemini API"]
   W -. OIDC + PKCE .-> E["Microsoft Entra ID"]
 ```
