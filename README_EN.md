@@ -171,6 +171,8 @@ GitHub Actions deployment prefers repository **Actions Variables**, then falls b
 
 ## iOS Shortcuts
 
+A `.shortcut` downloaded from GitHub may not be recognized as an install link by the iPhone Files app. The recommended path is to import it in the Mac Shortcuts app (double-click or drag it into the app), then enable Shortcuts iCloud Sync on both devices. You can also import it on Mac, copy its iCloud link, and open that link in iPhone Safari to add it. See [shortcuts/README.md](shortcuts/README.md) for the full steps, local signing fallback, and Apple Pay automation setup.
+
 First create a token in the app: **Settings → iOS Shortcut API Token** (shown once). All three shortcuts share:
 
 - **URL**: `https://<your-domain>/api/ingest`　**Method**: `POST`

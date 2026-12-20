@@ -171,6 +171,8 @@ GitHub Actions 部署优先读取项目仓库的 **Actions Variables**，缺少�
 
 ## iOS 快捷指令
 
+GitHub 下载的 `.shortcut` 文件在 iPhone“文件”中可能不会自动识别安装。推荐先在 Mac“快捷指令”App 双击或拖入文件，再开启 Mac 与 iPhone 的快捷指令 iCloud 同步；也可在 Mac 导入后复制 iCloud 链接，在 iPhone Safari 打开并添加。导入步骤、签名文件重建方式与 Apple Pay 自动化设置见 [shortcuts/README.md](shortcuts/README.md)。
+
 先在 App「设置 → iOS 快捷指令 API Token」创建 Token（只显示一次）。以下三个快捷指令共用：
 
 - **URL**：`https://<你的域名>/api/ingest`　**方法**：`POST`

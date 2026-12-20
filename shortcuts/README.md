@@ -14,6 +14,32 @@
 - **奖励与小费**：Apple Pay / 小票录入仍发送现金实际扣款金额；积分和里程由网页识别后单独记录，不会被当作消费金额。若提示补录小费，请打开网页账单录入金额，并确认它是否应加入当前总额；卡号匹配有歧义时也在网页选择账户。
 - **vCard Menu 视觉菜单**：脚本内建纯 Python 80×80 圆角渐变图标渲染器，为每个菜单项生成独立高清图标、主标题与灰色副标题。
 
+## 导入到 iPhone / iPad
+
+浏览器下载的 `.shortcut` 是快捷指令文件，不是 iCloud 安装链接；iPhone 的“文件”App 不一定会把它识别为可直接安装的快捷指令。如果点文件没有反应，按下面的 Mac 导入路径处理。
+
+### 推荐：先在 Mac 导入，再同步到 iPhone
+
+1. 在 GitHub Release 下载 `记个账 JotLedger.shortcut` 和 `记个账 Apple Pay 自动记账.shortcut`。
+2. 在 Mac 打开“快捷指令”App，把 `.shortcut` 文件拖进主窗口，或在 Finder 中双击。检查快捷指令内容后完成添加。Apple 也记录了这两种 Mac 导入方式：[在 Mac 导入快捷指令](https://support.apple.com/guide/shortcuts-mac/apd02bffbaac/mac)。
+3. 在 Mac“快捷指令 → 设置 → 通用”启用 iCloud 同步；在 iPhone“设置 → 快捷指令”启用 iCloud 同步。等待两个快捷指令出现在 iPhone 的“快捷指令”App 中。[Apple：同步快捷指令](https://support.apple.com/guide/shortcuts/apdb3a4240b0/ios)
+4. 首次添加或运行主快捷指令时，如果出现导入提问，填写服务地址、JotLedger API Token 和可选的 Cloudflare Access Service Token。配置保存到 `iCloud Drive/Shortcuts/JotLedger/config.json`；若未出现提问，可首次运行后选择“⚙️ 更新连接配置”。以后轮换 Token 也从该菜单操作。
+5. **Apple Pay 交易自动化仍需在 iPhone 单独添加**：快捷指令 App → 自动化 → 新建个人自动化 →“交易”，选择卡片并设为“立即运行”。`.shortcut` 文件只添加快捷指令本身，不会代替这项 Wallet 自动化配置。
+
+### 直接用 iCloud 链接添加
+
+如果不想依赖同步等待，在 Mac 的“快捷指令”App 打开已导入的快捷指令，点分享按钮并选“拷贝 iCloud 链接”；把链接发给自己，在 iPhone Safari 打开，查看内容后点“获取快捷指令 / 添加快捷指令”。Apple 的[分享快捷指令说明](https://support.apple.com/guide/shortcuts/apdf01f8c054/ios)说明了 iCloud 链接添加流程。
+
+### 文件提示无效或无法导入
+
+Release 的默认 `sign_mode=none` 产物未经过 Apple 原生签名。如果 Mac“快捷指令”拒绝该文件，可在已登录 iCloud 的 Mac 上重新生成并本机签名：
+
+```bash
+python3 shortcuts/build_shortcuts.py --out dist/shortcuts --sign local
+```
+
+然后从 `dist/shortcuts/` 导入签名后的 `.shortcut`。此命令会调用 macOS 自带的 `shortcuts sign`；不要通过不明网站上传快捷指令文件或 Token。
+
 ## 发布方式（按需单次运行）
 
 在 GitHub 仓库打开 **Actions → Release iOS Shortcuts (Manual) → Run workflow**：
