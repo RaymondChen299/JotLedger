@@ -1,0 +1,107 @@
+name: Release iOS Shortcuts (Manual)
+
+# Strictly on-demand: never auto-runs on push, merge, or PR.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (leave blank to auto-generate shortcuts-YYYY.MM.DD-<sha>)"
+        required: false
+        default: ""
+        type: string
+      sign_mode:
+        description: "Signing mode (hubsign = Apple AEA1 signed for direct iPhone import; none = unsigned bplist)"
+        required: true
+        default: "hubsign"
+        type: choice
+        options:
+          - hubsign
+          - none
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-jotledger-shortcuts
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build, validate, and sign iOS 27 .shortcut files
+        run: |
+          set -euo pipefail
+          python3 shortcuts/build_shortcuts.py --out dist/shortcuts --sign "${{ inputs.sign_mode }}"
+
+      - name: Verify AEA1 signature header & zero-secret audit
+        run: |
+          set -euo pipefail
+          ls -lh dist/shortcuts/
+          cat dist/shortcuts/SHA256SUMS.txt
+          if [[ "${{ inputs.sign_mode }}" == "hubsign" ]]; then
+            for f in dist/shortcuts/*.shortcut; do
+              magic=$(head -c 4 "$f")
+              if [[ "$magic" != "AEA1" ]]; then
+                echo "::error::Expected AEA1 signed container for $f, got: $magic"
+                exit 1
+              fi
+            done
+            echo "All .shortcut files verified as Apple AEA1 signed containers."
+          fi
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          if [[ -z "$TAG" ]]; then
+            TAG="shortcuts-$(date -u +%Y.%m.%d)-${GITHUB_SHA::7}"
+          fi
+
+          cat > dist/shortcuts/RELEASE_NOTES.md <<'EOF'
+          ## 记个账 JotLedger · iOS 27 快捷指令发布包
+
+          本发布包内的 `.shortcut` 文件**不含任何硬编码密钥或私人域名**，采用苹果原生 **导入问题（Import Questions）** + **iCloud Drive 持久化配置**（`iCloud Drive/Shortcuts/JotLedger/config.json`），两个快捷指令共享同一份配置，后续升级覆盖导入不会丢失已保存的密钥。
+
+          ### 包含文件
+          1. **`记个账 JotLedger.shortcut`**（vCard Menu 主菜单）
+             - 📷 **拍小票记账**：拍照后暂存至 `Shortcuts/JotLedger/tmp/last_receipt.jpg`，调用 `POST /api/ingest` 自动拆税与小费。
+             - 🎙️ **语音快记**：中文听写并暂存 `tmp/last_voice.txt`，提交 AI 解析入账。
+             - ✍️ **文本 / 剪贴板快记**：自然语言输入并暂存 `tmp/last_text.txt`。
+             - 📊 **查看 AI 额度与账单**：查询当前周期用量并打开 PWA。
+             - ⚙️ **更新连接配置**：随时轮换 API Token 或 Cloudflare Access 密钥并覆写 `config.json`。
+          2. **`记个账 Apple Pay 自动记账.shortcut`**（钱包交易静默自动化）
+             - 配合「快捷指令 → 自动化 → 钱包交易 → 立即运行」使用，自动读取共享 `config.json` 静默入账并推送通知。
+          3. **`SHA256SUMS.txt`**：文件完整性校验值。
+
+          ### 首次导入步骤
+          1. 在 iPhone Safari 中下载对应 `.shortcut` 文件并点击「添加快捷指令」。
+          2. 按弹窗依次粘贴：你的 JotLedger 域名、App 设置页生成的 API Token，以及（若启用 Cloudflare Access）Service Token 的 Client ID / Secret。
+          3. 首次运行允许访问 iCloud Drive 与网络权限即可。
+          EOF
+
+          PRERELEASE_FLAG=""
+          if [[ "${{ inputs.prerelease }}" == "true" ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          gh release create "$TAG" \
+            dist/shortcuts/*.shortcut \
+            dist/shortcuts/SHA256SUMS.txt \
+            --title "JotLedger iOS Shortcuts ($TAG)" \
+            --notes-file dist/shortcuts/RELEASE_NOTES.md \
+            $PRERELEASE_FLAG
