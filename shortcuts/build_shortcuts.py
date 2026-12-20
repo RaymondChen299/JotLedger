@@ -598,31 +598,33 @@ def _add_ingest_notification(b: ShortcutBuilder, resp_uid: str, resp_name: str) 
     """Parse /api/ingest JSON response and show a clean iOS notification."""
     err_uid = b.get_dict_value(out_ref(resp_uid, resp_name), "error", "api_error")
     gid = b.if_start(out_ref(err_uid, "api_error"), condition=100)
-    b.notify("记个账 · 录入失败", [out_ref(err_uid, "api_error"), "\n暂存文件已保留在 iCloud Drive/Shortcuts/JotLedger/tmp/"])
+    b.notify(
+        "记个账 · 录入失败",
+        [
+            out_ref(err_uid, "api_error"),
+            "\n若提示 Unauthorized / 401：请在网页设置中吊销旧 Token 并新建，再运行快捷指令的「config」更新连接；不要把 Token 放进网址。",
+            "\n暂存文件已保留在 iCloud Drive/Shortcuts/JotLedger/tmp/",
+        ],
+    )
     b.if_else(gid)
     merchant_uid = b.get_dict_value(out_ref(resp_uid, resp_name), "transaction.merchant", "tx_merchant")
     currency_uid = b.get_dict_value(out_ref(resp_uid, resp_name), "transaction.currency", "tx_currency")
     cents_uid = b.get_dict_value(out_ref(resp_uid, resp_name), "transaction.amount_cents", "tx_cents")
-    # Convert integer cents to decimal amount via Calculate
+    notices_uid = b.get_dict_value(out_ref(resp_uid, resp_name), "notices", "recording_notices")
+    has_transaction = b.if_start(out_ref(cents_uid, "tx_cents"), condition=100)
+    # Convert integer cents to decimal amount via Calculate.
     _, amt_uid = b.add(
         "is.workflow.actions.math",
-        {
-            "WFInput": token_attachment(out_ref(cents_uid, "tx_cents")),
-            "WFMathOperation": "÷",
-            "WFMathOperand": 100,
-        },
+        {"WFInput": token_attachment(out_ref(cents_uid, "tx_cents")), "WFMathOperation": "÷", "WFMathOperand": 100},
         custom_output="tx_amount",
     )
+    b.notify("✅ 已记账 · JotLedger", [out_ref(merchant_uid, "tx_merchant"), " · ", out_ref(currency_uid, "tx_currency"), " ", out_ref(amt_uid, "tx_amount"), "\n核对提示：", out_ref(notices_uid, "recording_notices")])
+    b.if_else(has_transaction)
     b.notify(
-        "✅ 已记账 · JotLedger",
-        [
-            out_ref(merchant_uid, "tx_merchant"),
-            " · ",
-            out_ref(currency_uid, "tx_currency"),
-            " ",
-            out_ref(amt_uid, "tx_amount"),
-        ],
+        "记个账 · 服务器未确认",
+        "响应中没有账单记录。检查网络、网页登录状态和快捷指令 Token / Cloudflare Access Service Token，再运行 config 更新连接。不要把凭据放入网址。",
     )
+    b.if_end(has_transaction)
     b.if_end(gid)
 
 

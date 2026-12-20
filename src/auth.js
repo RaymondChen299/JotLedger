@@ -80,16 +80,27 @@ async function verifyAccessJwt(env, request) {
   if (header.alg !== 'RS256' || typeof header.kid !== 'string') return null;
   const domain = String(env.ACCESS_TEAM_DOMAIN || '').replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase();
   if (!domain) return null;
+  const getKeys = async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch(`https://${domain}/cdn-cgi/access/certs`, { signal: controller.signal });
+      if (!res.ok) throw new HttpError(503, 'Cloudflare Access verification is temporarily unavailable');
+      const data = await res.json();
+      return Array.isArray(data.keys) ? data.keys : [];
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      throw new HttpError(503, 'Cloudflare Access verification is temporarily unavailable');
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   if (!jwksCache.keys || jwksCache.domain !== domain || Date.now() - jwksCache.at > 3600_000) {
-    const res = await fetch(`https://${domain}/cdn-cgi/access/certs`);
-    if (!res.ok) return null;
-    jwksCache = { at: Date.now(), keys: (await res.json()).keys || [], domain };
+    jwksCache = { at: Date.now(), keys: await getKeys(), domain };
   }
   let jwk = jwksCache.keys.find((k) => k.kid === header.kid);
   if (!jwk) {
-    const res = await fetch(`https://${domain}/cdn-cgi/access/certs`);
-    if (!res.ok) return null;
-    jwksCache = { at: Date.now(), keys: (await res.json()).keys || [], domain };
+    jwksCache = { at: Date.now(), keys: await getKeys(), domain };
     jwk = jwksCache.keys.find((k) => k.kid === header.kid);
   }
   if (!jwk) return null;
@@ -180,7 +191,10 @@ export async function authenticate(request, env) {
   if (mode === 'access') {
     if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD) throw new HttpError(500, 'Cloudflare Access requires ACCESS_TEAM_DOMAIN and ACCESS_AUD');
     let email = null;
-    try { email = await verifyAccessJwt(env, request); } catch { email = null; }
+    try { email = await verifyAccessJwt(env, request); } catch (e) {
+      if (e instanceof HttpError && e.status === 503) throw e;
+      email = null;
+    }
     if (!email) return null;
     email = email.trim().toLowerCase();
     const id = `acc_${(await sha256Hex(email)).slice(0, 24)}`;
@@ -200,7 +214,8 @@ export function checkOrigin(request, url) {
   if (['GET', 'HEAD', 'OPTIONS'].includes(request.method)) return true;
   if (/^Bearer\s/i.test(request.headers.get('Authorization') || '')) return true;
   const origin = request.headers.get('Origin');
-  return !origin || origin === url.origin;
+  if (origin) return origin === url.origin;
+  return request.headers.get('Sec-Fetch-Site') === 'same-origin';
 }
 
 // ---------- Entra OIDC ----------

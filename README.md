@@ -14,6 +14,9 @@
 | 多币种账户与转账 | 子币种余额、跨账户转账与换汇；转入和转出余额原子联动，转账不计入收入 / 支出汇总 |
 | 参考汇率 | Frankfurter v2 官方参考汇率按币种对缓存 24 小时；支持用户手动覆盖和收据票面结算金额 |
 | 账户管理 | 银行卡品牌 / 后四位匹配、低余额提醒、信用额度使用率、信用卡还款日与自动还款 |
+| 卡片返现与奖励账户 | 现金返现率或积分率、结算频率与去向；积分 / 里程独立于现金账户，消费估算和账单实际值分开 |
+| 小费与卡号别名 | 按分类提示补小费；实体卡、虚拟卡、Apple Pay / Google Pay 后四位辅助识别，不保存完整卡号 |
+| 分类树 | 分类组 → 分类 → 子分类；跨分类主题继续使用标签 |
 | 储蓄计息 | 支持每日 / 每月 / 每年计息、手动结息和每日 Cron 幂等入账 |
 | 智能录入 | 文本、语音（`MediaRecorder`）、小票图片 / PDF → Gemini 结构化 JSON 输出，自动匹配账户与分类 |
 | 规则兜底 | 未配置 `GEMINI_API_KEY` 或当日额度用尽时，使用确定性规则解析（金额 / 币种 / 商户 / 日期 / 税 / 小费），快捷指令永不中断 |
@@ -59,6 +62,8 @@ flowchart LR
 
 三种模式下，**iOS 快捷指令**均使用每用户独立的 `Authorization: Bearer <api_token>`（由该用户网页会话创建，数据库仅存 SHA-256 哈希，明文只显示一次，可随时吊销）。Token 直接映射到所属用户，不依赖浏览器 Cookie，也不替代 Cloudflare Access / Entra 的网页登录。
 
+网页在会话失效时只把当前站内路径保留在 `sessionStorage`，再通过同源顶层页面让 Access / Entra 正常续接；不会把凭据加进 URL，也不会自动重放任何写入请求。网络异常显示重试状态。快捷指令只用 Bearer API Token，401 提示在网页新建 Token 后运行 `config` 更新；Access Service Token 若使用，只通过 Shortcut 请求头发送。
+
 Entra 应用注册：在 Entra 管理中心新建应用 → 平台选 **Web**，重定向 URI 填 `ENTRA_REDIRECT_URI`（如 `https://<你的域名>/api/auth/callback`）→ 创建客户端密码 → 将租户 ID / 客户端 ID / 密钥填入配置。
 
 ## 小票图片存储方案对比
@@ -85,7 +90,7 @@ src/routes/ingest.js     POST /api/ingest（JSON + multipart）
 src/routes/transactions.js  账单 CRUD / 汇总 / CSV
 src/routes/accounts.js   账户 / 分类 / 预算
 src/routes/recurring.js  周期规则 + processDueRecurringRules()
-migrations/0001_init.sql 至 0003_accounts_fx_interest.sql  增量 D1 结构
+migrations/0001_init.sql 至 0004_rewards_categories_identifiers.sql  增量 D1 结构
 public/                  iOS PWA（index.html / app.js / styles.css / sw.js / manifest）
 ```
 
@@ -147,6 +152,8 @@ GitHub Actions 部署优先读取项目仓库的 **Actions Variables**，缺少�
 - **模型与额度**：主模型 / 备用模型（预设 + 自定义）、主额度与备用额度、超限后行为（`停止并提示超量` 或 `切换备用模型`）、刷新周期（每日 / 每周 / 每月 + 小时 + 周几或日期 + IANA 时区）。用量持久化在 D1 `ai_usage_periods`，重新部署不清零，并保留最近周期记录。
 - **数据库备份（不含密钥）**：`GET /api/export/database` → `jotledger-db-v1`；`POST /api/import/database` 按 `user_id` 隔离地 upsert（不删除已有数据）。小票图片在 R2，不含在备份内。
 - **Excel 账单导入**：设置页可导入 `.xlsx`，支持「收支账单」（日期、时间、类型、金额、一级 / 二级分类、标签、账户、备注）和「内部转账」（转出 / 转入账户）工作表。文件在浏览器本地解析，确认后仅发送标准化账单；导入预览可补账户 / 分类映射、缺失币种和跨币种转入金额，并查询参考汇率。同一份文件重试时会用稳定幂等键跳过已导入行；账本名、分摊明细和单笔预算排除标记会在预览中提示无法原样保留。
+- **缺失账户**：Excel 导入映射下拉框提供「创建账户」，可展开设置类型、币种、机构、卡品牌 / 后四位、信用额度与还款日。期初余额默认 0，填写时应表示导入日期范围前的余额。
+- **个人保险库**：无论是否勾选完整账本，都会带出账户配置、卡号别名、奖励账户、信用卡奖励设置和分类结构；完整账本选项额外包含交易、余额与奖励事件。只导入资料定义时不会用导出的余额覆盖当前余额。
 - **个人保险库**：`POST /api/export/personal-vault`（`{passphrase?, include_ledger?}`）含个人资料、AI 设置与解密后的 Key、Token 元数据；设置密码时为 PBKDF2-SHA256（310k）+ AES-256-GCM 加密，留空则明文。`POST /api/import/personal-vault` 恢复（Key 重新加密入库，密码错误返回 400）。
 - 数据库备份同步包含多币种余额与符号 / 手动汇率设置；跨用户 R2 小票指针和冲突的幂等交易会在导入响应中计为跳过项。
 - 上述设置、备份接口拒绝 Bearer API Token（403），只允许浏览器会话 / Access；只读 `/api/fx/rates` 可供 Token 查询。
@@ -154,6 +161,9 @@ GitHub Actions 部署优先读取项目仓库的 **Actions Variables**，缺少�
 ## 账户、多币种与汇率
 
 - **账户**：编辑账户可设置卡品牌、后四位、信用额度、还款日、低余额提醒、多币种余额、自动还款来源和储蓄年化利率。账户页支持余额校准、转账 / 换汇、立即还款与立即结息。
+- **奖励**：信用卡可配置无奖励 / 现金返现 / 积分、赚取率、结算频率和去向。消费估算不自动结算；账单上的积分加减单独保存，无法唯一匹配计划时待人工关联。返现抵本卡记为 `reward_credit`，只降低卡债、不计收入；转入存款账户才记收入。
+- **卡号识别**：主卡号及实体 / 虚拟 / Apple Pay / Google Pay 后四位可指向同一账户；唯一命中才自动选择，歧义会要求网页确认。
+- **分类与小费**：三层「分类组 → 分类 → 子分类」，交易继续引用稳定分类 ID；标签负责旅行、报销等跨分类主题。餐饮或标记过的小费类别在识别后会询问缺失的小费，并确认当前票面总额是否已经含小费；POS 小票未含小费时可把它加到入账总额，已含时只作拆分，避免重复计算。Shortcut 会提示打开网页核对。
 - **转账**：`POST /api/transactions` 使用 `kind: "transfer"`、`account_id`、`to_account_id`、`amount`、`currency`；可附 `to_amount` 与 `to_currency` 记录跨币种实际到账金额。转入与转出在同一数据库批次更新；转账会从月度收入 / 支出中排除。
 - **自动还款 / 计息**：每日 Cron 使用稳定幂等键 `autopay:<card_id>:<YYYY-MM>` 和 `interest:<account_id>:<YYYY-MM>`。所有账户仍遵循统一符号：正数表示净资产，信用卡欠款为负数。
 - **默认币种**：已有交易后不能修改默认币种，因为历史 `base_amount_cents` 以原本位币计算。新用户首次记账前可在设置页更改。
@@ -198,7 +208,7 @@ GitHub Actions 部署优先读取项目仓库的 **Actions Variables**，缺少�
 
 ## API 速览
 
-`/api/transactions`（含 transfer）· `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/repay` · `/api/accounts/:id/post-interest` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet`（浏览器 Excel 导入批次）· `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`。
+`/api/transactions`（含 transfer / reward_credit）· `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/identifiers` · `/api/accounts/:id/rewards` · `/api/reward-accounts` · `/api/reward-events` · `/api/category-groups` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`。
 
 ## 隐私与安全
 

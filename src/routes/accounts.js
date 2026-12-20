@@ -240,16 +240,24 @@ async function accounts(ctx, id) {
     }
     if (m === 'DELETE') {
       const used = await db.prepare('SELECT COUNT(*) AS n FROM transactions WHERE (account_id = ? OR to_account_id = ?) AND user_id = ?').bind(id, id, user.id).first();
-      if (used.n > 0) {
+      const rewarded = await db.prepare('SELECT COUNT(*) AS n FROM reward_events WHERE card_account_id = ? AND user_id = ?').bind(id, user.id).first();
+      const unlinkCashbackDestination = db.prepare(
+        "UPDATE card_reward_settings SET cash_destination = 'manual', destination_account_id = NULL, updated_at = ? WHERE destination_account_id = ? AND user_id = ?"
+      ).bind(nowIso(), id, user.id);
+      if (used.n > 0 || rewarded.n > 0) {
         await db.batch([
           db.prepare('UPDATE accounts SET archived = 1, is_default = 0, updated_at = ? WHERE id = ? AND user_id = ?').bind(nowIso(), id, user.id),
           db.prepare('UPDATE accounts SET autopay_source_account_id = NULL, autopay_enabled = 0, updated_at = ? WHERE autopay_source_account_id = ? AND user_id = ?').bind(nowIso(), id, user.id),
+          unlinkCashbackDestination,
         ]);
         return json({ ok: true, archived: true });
       }
       await db.batch([
         db.prepare('UPDATE recurring_rules SET account_id = NULL WHERE account_id = ? AND user_id = ?').bind(id, user.id),
         db.prepare('UPDATE accounts SET autopay_source_account_id = NULL, autopay_enabled = 0, updated_at = ? WHERE autopay_source_account_id = ? AND user_id = ?').bind(nowIso(), id, user.id),
+        unlinkCashbackDestination,
+        db.prepare('DELETE FROM card_reward_settings WHERE account_id = ? AND user_id = ?').bind(id, user.id),
+        db.prepare('DELETE FROM account_identifiers WHERE account_id = ? AND user_id = ?').bind(id, user.id),
         db.prepare('DELETE FROM account_balances WHERE account_id = ? AND user_id = ?').bind(id, user.id),
         db.prepare('DELETE FROM accounts WHERE id = ? AND user_id = ?').bind(id, user.id),
       ]);
@@ -440,7 +448,11 @@ async function categories(ctx, id) {
   const m = request.method;
 
   if (!id && m === 'GET') {
-    const { results } = await db.prepare('SELECT * FROM categories WHERE user_id = ? ORDER BY kind, sort_order, created_at').bind(user.id).all();
+    const { results } = await db.prepare(
+      `SELECT c.*, g.name AS group_name FROM categories c
+       LEFT JOIN category_groups g ON g.id = c.group_id AND g.user_id = c.user_id
+       WHERE c.user_id = ? ORDER BY c.kind, g.sort_order, c.sort_order, c.created_at`
+    ).bind(user.id).all();
     return json({ categories: results });
   }
   if (!id && m === 'POST') {
@@ -448,13 +460,24 @@ async function categories(ctx, id) {
     const name = str(b.name, 40);
     if (!name) throw new HttpError(400, 'name is required');
     const kind = CATEGORY_KINDS.includes(b.kind) ? b.kind : 'expense';
+    const parentId = str(b.parent_id, 64);
+    const groupId = str(b.group_id, 64);
+    const tipExpected = boolInt(b.tip_expected);
+    if (parentId) {
+      const parent = await db.prepare('SELECT id, kind, group_id, parent_id FROM categories WHERE id = ? AND user_id = ?').bind(parentId, user.id).first();
+      if (!parent || parent.kind !== kind || parent.parent_id) throw new HttpError(400, 'parent_id must be a top-level category of the same kind');
+    }
+    if (groupId) {
+      const group = await db.prepare('SELECT id, kind FROM category_groups WHERE id = ? AND user_id = ?').bind(groupId, user.id).first();
+      if (!group || group.kind !== kind) throw new HttpError(400, 'group_id must be a category group of the same kind');
+    }
     const max = await db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM categories WHERE user_id = ?').bind(user.id).first();
     const cid = uuid();
     await db.prepare(
-      `INSERT INTO categories (id, user_id, name, name_en, kind, icon, color, parent_id, sort_order, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(cid, user.id, name, str(b.name_en, 40), kind, str(b.icon, 8), str(b.color, 9), str(b.parent_id, 64), max.m + 1, nowIso()).run();
-    return json({ category: await db.prepare('SELECT * FROM categories WHERE id = ?').bind(cid).first() }, 201);
+      `INSERT INTO categories (id, user_id, name, name_en, kind, icon, color, parent_id, sort_order, created_at, group_id, tip_expected)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(cid, user.id, name, str(b.name_en, 40), kind, str(b.icon, 8), str(b.color, 9), parentId, max.m + 1, nowIso(), groupId, tipExpected).run();
+    return json({ category: await db.prepare('SELECT * FROM categories WHERE id = ? AND user_id = ?').bind(cid, user.id).first() }, 201);
   }
   if (id) {
     const row = await db.prepare('SELECT * FROM categories WHERE id = ? AND user_id = ?').bind(id, user.id).first();
@@ -468,19 +491,32 @@ async function categories(ctx, id) {
       if (b.kind !== undefined && CATEGORY_KINDS.includes(b.kind)) next.kind = b.kind;
       if (b.icon !== undefined) next.icon = str(b.icon, 8);
       if (b.color !== undefined) next.color = str(b.color, 9);
+      if (b.tip_expected !== undefined) next.tip_expected = boolInt(b.tip_expected);
+      if (b.group_id !== undefined) {
+        next.group_id = str(b.group_id, 64);
+        if (next.group_id) {
+          const group = await db.prepare('SELECT kind FROM category_groups WHERE id = ? AND user_id = ?').bind(next.group_id, user.id).first();
+          if (!group || group.kind !== next.kind || next.parent_id) throw new HttpError(400, 'group_id is only allowed on top-level categories of the same kind');
+        }
+      }
       if (b.parent_id !== undefined) next.parent_id = b.parent_id === id ? null : str(b.parent_id, 64);
       if (b.sort_order !== undefined) next.sort_order = clampInt(b.sort_order, -100000, 100000, row.sort_order);
+      if (next.parent_id) {
+        const parent = await db.prepare('SELECT id, kind, parent_id FROM categories WHERE id = ? AND user_id = ?').bind(next.parent_id, user.id).first();
+        if (!parent || parent.kind !== next.kind || parent.parent_id) throw new HttpError(400, 'parent_id must be a top-level category of the same kind');
+        next.group_id = null;
+      }
       await db.prepare(
-        'UPDATE categories SET name=?, name_en=?, kind=?, icon=?, color=?, parent_id=?, sort_order=? WHERE id=? AND user_id=?'
-      ).bind(next.name, next.name_en, next.kind, next.icon, next.color, next.parent_id, next.sort_order, id, user.id).run();
-      return json({ category: await db.prepare('SELECT * FROM categories WHERE id = ?').bind(id).first() });
+        'UPDATE categories SET name=?, name_en=?, kind=?, icon=?, color=?, parent_id=?, sort_order=?, group_id=?, tip_expected=? WHERE id=? AND user_id=?'
+      ).bind(next.name, next.name_en, next.kind, next.icon, next.color, next.parent_id, next.sort_order, next.group_id, next.tip_expected, id, user.id).run();
+      return json({ category: await db.prepare('SELECT * FROM categories WHERE id = ? AND user_id = ?').bind(id, user.id).first() });
     }
     if (m === 'DELETE') {
       await db.batch([
         db.prepare('UPDATE transactions SET category_id = NULL WHERE category_id = ? AND user_id = ?').bind(id, user.id),
         db.prepare('UPDATE recurring_rules SET category_id = NULL WHERE category_id = ? AND user_id = ?').bind(id, user.id),
         db.prepare('DELETE FROM budgets WHERE category_id = ? AND user_id = ?').bind(id, user.id),
-        db.prepare('UPDATE categories SET parent_id = NULL WHERE parent_id = ? AND user_id = ?').bind(id, user.id),
+        db.prepare('UPDATE categories SET parent_id = NULL, group_id = ? WHERE parent_id = ? AND user_id = ?').bind(row.group_id, id, user.id),
         db.prepare('DELETE FROM categories WHERE id = ? AND user_id = ?').bind(id, user.id),
       ]);
       return json({ ok: true });
@@ -498,7 +534,10 @@ async function budgets(ctx, id) {
 
   if (!id && m === 'GET') {
     const { results } = await db.prepare(
-      `SELECT b.*, c.name AS category_name FROM budgets b LEFT JOIN categories c ON c.id = b.category_id AND c.user_id = b.user_id
+      `SELECT b.*, CASE WHEN c.id IS NULL THEN NULL ELSE COALESCE(g.name || ' / ', '') || COALESCE(pc.name || ' / ', '') || c.name END AS category_name
+       FROM budgets b LEFT JOIN categories c ON c.id = b.category_id AND c.user_id = b.user_id
+       LEFT JOIN categories pc ON pc.id = c.parent_id AND pc.user_id = c.user_id
+       LEFT JOIN category_groups g ON g.id = COALESCE(c.group_id, pc.group_id) AND g.user_id = c.user_id
        WHERE b.user_id = ? ORDER BY b.created_at`
     ).bind(user.id).all();
     return json({ budgets: results });

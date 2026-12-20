@@ -23,7 +23,11 @@ const MODEL_PRESETS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.6-
 // Ledger tables: whitelist of columns + conflict target. `user_id` is always forced to the caller.
 const LEDGER_TABLES = [
   { name: 'accounts', pk: ['id'], cols: ['id', 'user_id', 'name', 'type', 'currency', 'institution', 'last4', 'balance_cents', 'credit_limit_cents', 'billing_day', 'is_default', 'archived', 'created_at', 'updated_at', 'card_brand', 'is_multicurrency', 'low_balance_alert_cents', 'payment_due_day', 'autopay_enabled', 'autopay_mode', 'autopay_fixed_cents', 'autopay_source_account_id', 'last_autopay_month', 'interest_enabled', 'annual_interest_rate', 'interest_compounding', 'interest_payout_day', 'last_interest_month'], order: 'created_at' },
-  { name: 'categories', pk: ['id'], cols: ['id', 'user_id', 'name', 'name_en', 'kind', 'icon', 'color', 'parent_id', 'sort_order', 'created_at'], order: 'sort_order' },
+  { name: 'category_groups', pk: ['id'], cols: ['id', 'user_id', 'name', 'name_en', 'kind', 'sort_order', 'created_at'], order: 'sort_order' },
+  { name: 'categories', pk: ['id'], cols: ['id', 'user_id', 'name', 'name_en', 'kind', 'icon', 'color', 'parent_id', 'sort_order', 'created_at', 'group_id', 'tip_expected'], order: 'sort_order' },
+  { name: 'account_identifiers', pk: ['id'], cols: ['id', 'user_id', 'account_id', 'kind', 'brand', 'last4', 'label', 'created_at'], order: 'created_at' },
+  { name: 'reward_accounts', pk: ['id'], cols: ['id', 'user_id', 'name', 'reward_type', 'unit_name', 'initial_units', 'notes', 'archived', 'created_at', 'updated_at'], order: 'created_at' },
+  { name: 'card_reward_settings', pk: ['user_id', 'account_id'], cols: ['user_id', 'account_id', 'reward_type', 'cashback_bps', 'points_per_currency', 'reward_account_id', 'settlement_frequency', 'settlement_threshold_cents', 'cash_destination', 'destination_account_id', 'updated_at'], order: 'updated_at' },
   { name: 'transactions', pk: ['id'], cols: ['id', 'user_id', 'kind', 'merchant', 'description', 'amount_cents', 'currency', 'exchange_rate', 'base_amount_cents', 'subtotal_cents', 'tax_cents', 'tax_label', 'tip_cents', 'discount_cents', 'account_id', 'category_id', 'payment_method', 'occurred_at', 'source', 'idempotency_key', 'tags_json', 'raw_input', 'ai_confidence', 'status', 'created_at', 'updated_at', 'to_account_id', 'to_amount_cents', 'to_currency', 'fx_source', 'exchange_rate_date', 'exchange_rate_provider'], order: 'occurred_at' },
   { name: 'transaction_items', pk: ['id'], cols: ['id', 'transaction_id', 'user_id', 'name', 'quantity', 'unit_price_cents', 'total_cents', 'category_hint'], order: 'id' },
   { name: 'receipts', pk: ['id'], cols: ['id', 'transaction_id', 'user_id', 'storage_type', 'storage_key', 'mime_type', 'size_bytes', 'original_filename', 'ocr_json', 'created_at'], order: 'created_at' },
@@ -33,10 +37,15 @@ const LEDGER_TABLES = [
   { name: 'user_currency_settings', pk: ['user_id'], cols: ['user_id', 'default_currency', 'symbol_map_json', 'manual_rates_json', 'auto_fx_enabled', 'updated_at'], order: 'user_id' },
   { name: 'ai_usage_periods', pk: ['period_key', 'user_id'], cols: ['period_key', 'user_id', 'primary_used', 'fallback_used', 'last_model', 'updated_at'], order: 'updated_at' },
   { name: 'ai_usage_daily', pk: ['date_utc', 'user_id'], cols: ['date_utc', 'user_id', 'used_requests', 'updated_at'], order: 'date_utc' },
+  { name: 'reward_events', pk: ['id'], cols: ['id', 'user_id', 'reward_account_id', 'card_account_id', 'transaction_id', 'reward_type', 'event_type', 'status', 'units', 'amount_cents', 'unit_name', 'note', 'idempotency_key', 'occurred_at', 'created_at'], order: 'occurred_at' },
 ];
 const STORAGE_TYPES = ['r2', 'webdav', 'nas_sftp', 'ios_photo_id', 'external_url'];
 const IMPORT_DEFAULTS = {
-  accounts: { is_multicurrency: 0, autopay_enabled: 0, autopay_mode: 'full', interest_enabled: 0, interest_compounding: 'monthly' },
+  accounts: { balance_cents: 0, is_multicurrency: 0, autopay_enabled: 0, autopay_mode: 'full', interest_enabled: 0, interest_compounding: 'monthly' },
+  categories: { group_id: null, tip_expected: 0 },
+  reward_accounts: { initial_units: 0, archived: 0 },
+  card_reward_settings: { reward_type: 'none', settlement_frequency: 'statement', cash_destination: 'statement_credit' },
+  reward_events: { status: 'posted' },
   transactions: { to_account_id: null, to_amount_cents: null, to_currency: null, fx_source: null, exchange_rate_date: null, exchange_rate_provider: null },
 };
 
@@ -165,8 +174,10 @@ function upsertSql(t) {
     ON CONFLICT (${t.pk.join(', ')}) DO UPDATE SET ${upd} WHERE ${t.name}.user_id = excluded.user_id`;
 }
 
-async function importLedger(env, user, ledger) {
+async function importLedger(env, user, ledger, accountMap = {}) {
   if (!ledger || typeof ledger !== 'object') throw new HttpError(400, 'Missing ledger data');
+  ledger = await applyAccountMapping(env, user, ledger, accountMap);
+  ledger = await remapForeignIds(env, user, ledger);
   let total = 0;
   for (const t of LEDGER_TABLES) {
     if (ledger[t.name] !== undefined && !Array.isArray(ledger[t.name])) throw new HttpError(400, `${t.name} must be an array`);
@@ -228,6 +239,125 @@ async function importLedger(env, user, ledger) {
     throw new HttpError(400, 'Import failed: data violates schema constraints (rows imported before the failure are kept; re-importing is safe)');
   }
   return { ...counts, skipped };
+}
+
+async function applyAccountMapping(env, user, source, accountMap = {}) {
+  const ledger = JSON.parse(JSON.stringify(source));
+  if (!accountMap || typeof accountMap !== 'object' || Array.isArray(accountMap)) throw new HttpError(400, 'account_map must be an object');
+  const rows = ledger.accounts || [];
+  const idMap = new Map();
+  const targets = new Set();
+  for (const row of rows) {
+    if (!row?.id) continue;
+    const selected = accountMap[row.id];
+    if (!selected) continue;
+    if (selected === 'create') {
+      const collision = await env.DB.prepare('SELECT id FROM accounts WHERE id = ? AND user_id = ?').bind(row.id, user.id).first();
+      if (collision) { const createdId = uuid(); idMap.set(row.id, createdId); row.id = createdId; }
+      continue;
+    }
+    if (typeof selected !== 'string' || selected.length > 200) throw new HttpError(400, 'account_map contains an invalid target');
+    const target = await env.DB.prepare('SELECT id, type, currency, is_multicurrency, balance_cents FROM accounts WHERE id = ? AND user_id = ?').bind(selected, user.id).first();
+    if (!target) throw new HttpError(400, 'account_map target is not owned by this user');
+    if (target.type !== row.type || (target.currency !== row.currency && !target.is_multicurrency)) throw new HttpError(409, `Mapped account must match source type and currency: ${row.name}`);
+    if (targets.has(target.id)) throw new HttpError(409, 'Two imported accounts cannot map to the same account');
+    targets.add(target.id);
+    if (target.id !== row.id && (ledger.transactions || []).length) {
+      const used = await env.DB.prepare('SELECT 1 FROM transactions WHERE user_id = ? AND (account_id = ? OR to_account_id = ?) LIMIT 1').bind(user.id, target.id, target.id).first();
+      if (used) throw new HttpError(409, `Mapped account ${row.name} already has transactions; choose create to preserve balances`);
+    }
+    idMap.set(row.id, target.id);
+    row.id = target.id;
+    if (!(ledger.transactions || []).length) row.balance_cents = target.balance_cents;
+  }
+  const rewrite = (records, fields) => {
+    for (const record of records || []) for (const field of fields) if (idMap.has(record[field])) record[field] = idMap.get(record[field]);
+  };
+  for (const table of ['accounts', 'transactions', 'recurring_rules', 'card_reward_settings', 'account_identifiers']) {
+    rewrite(ledger[table], ['account_id', 'to_account_id', 'autopay_source_account_id', 'destination_account_id']);
+  }
+  rewrite(ledger.account_identifiers, ['account_id']);
+  rewrite(ledger.account_balances, ['account_id']);
+  rewrite(ledger.reward_events, ['card_account_id']);
+  return ledger;
+}
+
+async function validateAccountMapping(env, user, rows, accountMap, hasTransactions) {
+  if (!accountMap || typeof accountMap !== 'object' || Array.isArray(accountMap)) throw new HttpError(400, 'account_map must be an object');
+  const used = new Set();
+  for (const row of rows || []) {
+    const selected = accountMap[row?.id];
+    if (!selected || selected === 'create') continue;
+    if (typeof selected !== 'string') throw new HttpError(400, 'account_map contains an invalid target');
+    const target = await env.DB.prepare('SELECT id, type, currency, is_multicurrency FROM accounts WHERE id = ? AND user_id = ?').bind(selected, user.id).first();
+    if (!target) throw new HttpError(400, 'account_map target is not owned by this user');
+    if (target.type !== row.type || (target.currency !== row.currency && !target.is_multicurrency)) throw new HttpError(409, `Mapped account must match source type and currency: ${row.name}`);
+    if (used.has(target.id)) throw new HttpError(409, 'Two imported accounts cannot map to the same account');
+    used.add(target.id);
+    if (target.id !== row.id && hasTransactions) {
+      const history = await env.DB.prepare('SELECT 1 FROM transactions WHERE user_id = ? AND (account_id = ? OR to_account_id = ?) LIMIT 1').bind(user.id, target.id, target.id).first();
+      if (history) throw new HttpError(409, `Mapped account ${row.name} already has transactions; choose create to preserve balances`);
+    }
+  }
+}
+
+async function remapForeignIds(env, user, source) {
+  const ledger = JSON.parse(JSON.stringify(source));
+  const mapTable = async (table) => {
+    const map = new Map();
+    const ids = [...new Set((ledger[table] || []).map((row) => row?.id).filter((id) => typeof id === 'string' && id))];
+    for (let i = 0; i < ids.length; i += BATCH_SIZE) {
+      const chunk = ids.slice(i, i + BATCH_SIZE);
+      const { results } = await env.DB.prepare(`SELECT id, user_id FROM ${table} WHERE id IN (${chunk.map(() => '?').join(',')})`).bind(...chunk).all();
+      for (const collision of results) if (collision.user_id !== user.id) map.set(collision.id, uuid());
+    }
+    return map;
+  };
+  const accountIds = await mapTable('accounts');
+  const groupIds = await mapTable('category_groups');
+  const categoryIds = await mapTable('categories');
+  const rewardIds = await mapTable('reward_accounts');
+  const renameId = (rows, field, map) => { for (const row of rows || []) if (map.has(row[field])) row[field] = map.get(row[field]); };
+  renameId(ledger.accounts, 'id', accountIds);
+  renameId(ledger.category_groups, 'id', groupIds);
+  renameId(ledger.categories, 'id', categoryIds);
+  renameId(ledger.categories, 'group_id', groupIds);
+  renameId(ledger.categories, 'parent_id', categoryIds);
+  renameId(ledger.reward_accounts, 'id', rewardIds);
+  for (const field of ['account_id', 'to_account_id', 'autopay_source_account_id', 'destination_account_id']) {
+    for (const table of ['transactions', 'recurring_rules', 'accounts', 'budgets', 'card_reward_settings', 'account_identifiers']) renameId(ledger[table], field, accountIds);
+  }
+  renameId(ledger.card_reward_settings, 'reward_account_id', rewardIds);
+  renameId(ledger.reward_events, 'reward_account_id', rewardIds);
+  renameId(ledger.reward_events, 'card_account_id', accountIds);
+  renameId(ledger.transactions, 'category_id', categoryIds);
+  renameId(ledger.recurring_rules, 'category_id', categoryIds);
+  renameId(ledger.budgets, 'category_id', categoryIds);
+  renameId(ledger.account_balances, 'account_id', accountIds);
+  return ledger;
+}
+
+async function personalProfileLedger(env, user, data, accountMap = {}) {
+  const accountProfiles = Array.isArray(data.account_profiles) ? data.account_profiles : [];
+  const accounts = [];
+  const balances = [];
+  for (const profile of accountProfiles) {
+    if (!profile || typeof profile !== 'object' || typeof profile.id !== 'string') continue;
+    const mappedId = accountMap[profile.id] && accountMap[profile.id] !== 'create' ? accountMap[profile.id] : profile.id;
+    const existing = await env.DB.prepare('SELECT balance_cents FROM accounts WHERE id = ? AND user_id = ?').bind(mappedId, user.id).first();
+    const balance = accountMap[profile.id] === 'create' ? 0 : (existing?.balance_cents ?? 0);
+    accounts.push({ ...profile, balance_cents: balance, user_id: user.id, created_at: profile.created_at || nowIso(), updated_at: nowIso() });
+    if (profile.is_multicurrency) balances.push({ account_id: profile.id, user_id: user.id, currency: profile.currency, balance_cents: balance, updated_at: nowIso() });
+  }
+  return importLedger(env, user, {
+    accounts,
+    account_balances: balances,
+    account_identifiers: Array.isArray(data.account_identifiers) ? data.account_identifiers : [],
+    reward_accounts: Array.isArray(data.reward_accounts) ? data.reward_accounts : [],
+    card_reward_settings: Array.isArray(data.card_reward_settings) ? data.card_reward_settings : [],
+    category_groups: Array.isArray(data.category_groups) ? data.category_groups : [],
+    categories: Array.isArray(data.categories) ? data.categories : [],
+  }, accountMap);
 }
 
 async function importSpreadsheetBatch(env, user, rows) {
@@ -399,8 +529,13 @@ export async function handleSettingsRoutes(ctx) {
     if (m !== 'POST') return errorResponse(405, 'Use POST');
     const body = await readJson(request, MAX_IMPORT_BYTES);
     if (body.format !== DB_FORMAT) throw new HttpError(400, `format must be ${DB_FORMAT}`);
+    if (body.preview === true) {
+      const { results: existingAccounts } = await env.DB.prepare('SELECT id, name, type, currency, archived, is_multicurrency FROM accounts WHERE user_id = ? ORDER BY archived, name').bind(user.id).all();
+      return json({ preview: true, include_ledger: true, accounts: (body.accounts || []).map((a) => ({ id: a.id, name: a.name, type: a.type, currency: a.currency })), existing_accounts: existingAccounts });
+    }
+    await validateAccountMapping(env, user, body.accounts || [], body.account_map || {}, !!(body.transactions || []).length);
     await restoreProfile(env, user, body.user);
-    return json({ ok: true, imported: await importLedger(env, user, body) });
+    return json({ ok: true, imported: await importLedger(env, user, body, body.account_map || {}) });
   }
   if (path === '/api/import/spreadsheet') {
     if (m !== 'POST') return errorResponse(405, 'Use POST');
@@ -436,6 +571,20 @@ export async function handleSettingsRoutes(ctx) {
       },
       api_tokens: tokens, // metadata only; token hashes cannot recover plaintext tokens
     };
+    const { results: accountRows } = await env.DB.prepare('SELECT * FROM accounts WHERE user_id = ? ORDER BY created_at').bind(user.id).all();
+    data.account_profiles = accountRows.map(({ balance_cents, last_autopay_month, last_interest_month, ...account }) => account);
+    const [identifiers, rewardAccounts, cardRewards, groups, categories] = await env.DB.batch([
+      env.DB.prepare('SELECT * FROM account_identifiers WHERE user_id = ? ORDER BY created_at').bind(user.id),
+      env.DB.prepare('SELECT * FROM reward_accounts WHERE user_id = ? ORDER BY created_at').bind(user.id),
+      env.DB.prepare('SELECT * FROM card_reward_settings WHERE user_id = ? ORDER BY updated_at').bind(user.id),
+      env.DB.prepare('SELECT * FROM category_groups WHERE user_id = ? ORDER BY sort_order').bind(user.id),
+      env.DB.prepare('SELECT * FROM categories WHERE user_id = ? ORDER BY sort_order').bind(user.id),
+    ]);
+    data.account_identifiers = identifiers.results;
+    data.reward_accounts = rewardAccounts.results;
+    data.card_reward_settings = cardRewards.results;
+    data.category_groups = groups.results;
+    data.categories = categories.results;
     if (body.include_ledger === true) data.ledger = await exportLedger(env, user.id);
     const payload = { exported_at: nowIso(), data };
     const vault = passphrase
@@ -461,14 +610,24 @@ export async function handleSettingsRoutes(ctx) {
       data = vault.data;
     }
     if (!data || typeof data !== 'object') throw new HttpError(400, 'Vault has no data');
-    const result = { profile: false, ai_settings: false, ledger: null, api_tokens_skipped: Array.isArray(data.api_tokens) ? data.api_tokens.length : 0 };
+    if (body.preview === true) {
+      const profiles = Array.isArray(data.account_profiles) ? data.account_profiles : (data.ledger?.accounts || []);
+      const { results: existingAccounts } = await env.DB.prepare('SELECT id, name, type, currency, archived, is_multicurrency FROM accounts WHERE user_id = ? ORDER BY archived, name').bind(user.id).all();
+      return json({ preview: true, include_ledger: !!data.ledger, accounts: profiles.map((a) => ({ id: a.id, name: a.name, type: a.type, currency: a.currency })), existing_accounts: existingAccounts });
+    }
+    await validateAccountMapping(env, user, data.ledger?.accounts || data.account_profiles, body.account_map || {}, !!(data.ledger?.transactions || []).length);
+    const result = { profile: false, ai_settings: false, ledger: null, accounts: 0, api_tokens_skipped: Array.isArray(data.api_tokens) ? data.api_tokens.length : 0 };
     if (data.ai_settings && typeof data.ai_settings === 'object') {
       const { clear_api_key, ...ai } = data.ai_settings; // a vault never clears the existing key
       await applyAiSettings(env, user.id, ai);
       result.ai_settings = true;
     }
     result.profile = await restoreProfile(env, user, data.user);
-    if (data.ledger) result.ledger = await importLedger(env, user, data.ledger);
+    if (data.ledger) result.ledger = await importLedger(env, user, data.ledger, body.account_map || {});
+    else if (Array.isArray(data.account_profiles)) {
+      const profileCounts = await personalProfileLedger(env, user, data, body.account_map || {});
+      result.accounts = profileCounts.accounts || 0;
+    }
     return json({ ok: true, restored: result });
   }
   return null;

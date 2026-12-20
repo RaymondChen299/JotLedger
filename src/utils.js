@@ -292,16 +292,24 @@ export async function ensureUser(env, { id, email = null, displayName = null, pr
 
 export async function seedUserDefaults(env, userId, currency, now = nowIso()) {
   const stmts = [];
+  const expenseGroup = uuid();
+  const incomeGroup = uuid();
+  stmts.push(
+    env.DB.prepare('INSERT INTO category_groups (id, user_id, name, name_en, kind, sort_order, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)')
+      .bind(expenseGroup, userId, '日常生活', 'Everyday', 'expense', now),
+    env.DB.prepare('INSERT INTO category_groups (id, user_id, name, name_en, kind, sort_order, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)')
+      .bind(incomeGroup, userId, '收入', 'Income', 'income', now),
+  );
   const catStmt = env.DB.prepare(
-    `INSERT INTO categories (id, user_id, name, name_en, kind, icon, color, parent_id, sort_order, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
+    `INSERT INTO categories (id, user_id, name, name_en, kind, icon, color, parent_id, sort_order, created_at, group_id, tip_expected)
+     VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`
   );
   let order = 0;
   for (const [name, en, icon, color] of STARTER_EXPENSE_CATEGORIES) {
-    stmts.push(catStmt.bind(uuid(), userId, name, en, 'expense', icon, color, order++, now));
+    stmts.push(catStmt.bind(uuid(), userId, name, en, 'expense', icon, color, order++, now, expenseGroup, name === '餐饮' ? 1 : 0));
   }
   for (const [name, en, icon, color] of STARTER_INCOME_CATEGORIES) {
-    stmts.push(catStmt.bind(uuid(), userId, name, en, 'income', icon, color, order++, now));
+    stmts.push(catStmt.bind(uuid(), userId, name, en, 'income', icon, color, order++, now, incomeGroup, 0));
   }
   stmts.push(
     env.DB.prepare(

@@ -14,6 +14,9 @@
 | Multi-currency accounts & transfers | Per-currency sub-balances, cross-account transfers and FX; both sides update atomically and transfers stay out of income/expense totals |
 | Reference FX | Frankfurter v2 official reference rates cached for 24 hours, with user overrides and receipt settlement amounts |
 | Account management | Card brand / last-4 matching, low-balance alerts, credit utilization, due dates and credit autopay |
+| Card rewards | Per-card cashback or points rates, settlement preference and destination; reward accounts stay separate from cash balances and actual issuer activity stays separate from estimates |
+| Tips and card aliases | Tip prompts by category; physical, virtual, Apple Pay and Google Pay last-four aliases aid matching without storing full card numbers |
+| Category tree | Category group → category → subcategory, with tags for topics that cross categories |
 | Savings interest | Daily / monthly / yearly compounding, manual posting and idempotent daily Cron posting |
 | Smart capture | Text, voice (`MediaRecorder`), receipt image / PDF → Gemini Structured JSON Output, with automatic account & category matching |
 | Rule-based fallback | Without `GEMINI_API_KEY`, or when the daily AI cap is hit, a deterministic parser extracts amount / currency / merchant / date / tax / tip so Shortcuts never break |
@@ -59,6 +62,8 @@ Every business table carries `user_id`, so both modes share one schema; isolatio
 
 In all modes, **iOS Shortcuts** authenticate with a per-user `Authorization: Bearer <api_token>` (created from that user's web session; only the SHA-256 hash is stored, the plaintext is shown once, revocable any time). Tokens map directly to their owner and do not depend on a browser cookie.
 
+When a web session expires, the page keeps only its same-site path in `sessionStorage` and returns through a top-level same-origin navigation so Access / Entra can resume normally. It never puts credentials in a URL or automatically replays a write request. Network timeouts show a retry state. Shortcuts use only the Bearer API token; a 401 tells the user to create a replacement in the web app and run `config` to update it. An optional Access service token travels only in Shortcut request headers.
+
 Entra app registration: in the Entra admin center create an app → platform **Web** → redirect URI = `ENTRA_REDIRECT_URI` (e.g. `https://<your-domain>/api/auth/callback`) → create a client secret → put tenant ID / client ID / secret into configuration.
 
 ## Receipt storage options
@@ -85,7 +90,7 @@ src/routes/ingest.js     POST /api/ingest (JSON + multipart)
 src/routes/transactions.js  transactions CRUD / summary / CSV
 src/routes/accounts.js   accounts / categories / budgets
 src/routes/recurring.js  recurring rules + processDueRecurringRules()
-migrations/0001_init.sql through 0003_accounts_fx_interest.sql  additive D1 schema
+migrations/0001_init.sql through 0004_rewards_categories_identifiers.sql  additive D1 schema
 public/                  iOS PWA (index.html / app.js / styles.css / sw.js / manifest)
 ```
 
@@ -147,6 +152,8 @@ GitHub Actions deployment prefers repository **Actions Variables**, then falls b
 - **Models & quota**: primary/backup model (presets + custom), primary and backup quota, over-limit behaviour (`stop` or `fallback_model`), reset schedule (daily/weekly/monthly + hour + weekday/day + IANA timezone). Usage is persisted in D1 `ai_usage_periods` (survives deployments) with the last periods kept as history.
 - **Database backup (no secrets)**: `GET /api/export/database` → `jotledger-db-v1`; `POST /api/import/database` upserts strictly scoped to the caller's `user_id` (never deletes). Receipt image files live in R2 and are not included.
 - **Excel transaction import**: the Settings tab accepts `.xlsx` files with `收支账单` (date, time, type, amount, category, tags, account and notes) and `内部转账` (source and destination account) sheets. The workbook is parsed in the browser; only normalized transactions are sent after confirmation. The preview lets users map accounts / categories and fill in missing currency or cross-currency destination amounts, and can look up reference FX rates. Stable idempotency keys skip rows already imported from the same file on retry. Book names, split details and per-row budget exclusions are called out because the ledger cannot preserve them as-is.
+- **Missing accounts**: the Excel mapping dropdown can create an account and expand fields for type, currency, institution, card brand / last four, credit limit and due date. Opening balance defaults to zero and should represent the balance before the imported date range.
+- **Personal vault**: account definitions, card aliases, reward accounts, card reward settings and category structure are included even when the full ledger option is off. The full ledger option adds transactions, balances and reward events; importing definitions alone does not overwrite a current account balance.
 - **Personal vault**: `POST /api/export/personal-vault` (`{passphrase?, include_ledger?}`) contains profile, AI settings with the decrypted key, and token metadata; with a passphrase it is PBKDF2-SHA256 (310k) + AES-256-GCM encrypted, otherwise plaintext. `POST /api/import/personal-vault` restores it (key re-encrypted at rest; wrong passphrase → 400).
 - Database backups include multi-currency balances and currency settings. Cross-user R2 receipt pointers and transaction idempotency conflicts are reported as skipped during import.
 - Settings and backup endpoints reject Bearer API tokens (403); read-only `/api/fx/rates` is available to tokens.
@@ -154,6 +161,9 @@ GitHub Actions deployment prefers repository **Actions Variables**, then falls b
 ## Accounts, currencies and FX
 
 - **Accounts**: configure card brand, last four digits, credit limit, due date, low-balance threshold, multi-currency balances, autopay source and annual savings rate. The Accounts tab supports balance calibration, transfers / FX, immediate card repayment and interest posting.
+- **Rewards**: cards can use no rewards, cashback or points, with an earn rate, settlement preference and destination. Purchase estimates never settle automatically. Issuer statement activity is recorded separately; an ambiguous program is left for manual matching. `reward_credit` reduces card debt without counting as income; a payout to a deposit account is recorded as income.
+- **Card identifiers**: the primary card and physical / virtual / Apple Pay / Google Pay last-four aliases can identify one account. Only a unique match is automatic; ambiguous matches are shown for confirmation.
+- **Categories and tips**: use up to three levels, group → category → subcategory. Keep tags for topics that cross categories. Receipt recognition prompts for a missing tip for dining or flagged categories, then asks whether the current receipt total already includes it. A POS tip can be added to the posted amount when needed; an already included tip is stored only as a breakdown to prevent double counting. Shortcuts notify the user to finish this check on the web.
 - **Transfers**: `POST /api/transactions` with `kind: "transfer"`, `account_id`, `to_account_id`, `amount`, and `currency`. Optional `to_amount` and `to_currency` record the actual amount received in a cross-currency transfer. Both balances update in one database batch; transfers are excluded from monthly income and expense totals.
 - **Autopay / interest**: the daily Cron uses stable idempotency keys `autopay:<card_id>:<YYYY-MM>` and `interest:<account_id>:<YYYY-MM>`. Account balances use one sign convention: positive is net assets; credit card debt is negative.
 - **Default currency**: it cannot change after transactions exist because historical `base_amount_cents` use the original base currency. New users may change it before their first transaction.
@@ -198,7 +208,7 @@ Actions: **Record Audio** → **Get Contents of URL**, body **Form**: `audio` = 
 
 ## API overview
 
-`/api/transactions` (including transfers) · `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/repay` · `/api/accounts/:id/post-interest` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` (browser-prepared Excel import batches) · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`.
+`/api/transactions` (including transfers / reward credits) · `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/identifiers` · `/api/accounts/:id/rewards` · `/api/reward-accounts` · `/api/reward-events` · `/api/category-groups` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`.
 
 ## Privacy & security
 

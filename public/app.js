@@ -6,6 +6,8 @@ const S = {
   me: null,
   accounts: [],
   categories: [],
+  categoryGroups: [],
+  rewardAccounts: [],
   tab: 'overview',
   month: monthOf(new Date()),
   billsMonth: monthOf(new Date()),
@@ -47,18 +49,41 @@ class ApiError extends Error {
 }
 
 async function api(path, { method = 'GET', body, form } = {}) {
-  const opts = { method, credentials: 'same-origin', headers: {} };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  const opts = { method, credentials: 'same-origin', redirect: 'manual', signal: controller.signal, headers: { Accept: 'application/json' } };
   if (form) opts.body = form;
   else if (body !== undefined) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
   }
-  const res = await fetch(path, opts);
+  let res, raw;
+  try {
+    res = await fetch(path, opts);
+    raw = await res.text();
+  }
+  catch (e) {
+    clearTimeout(timer);
+    throw new ApiError(e && e.name === 'AbortError' ? '请求超时，请检查连接后重试' : '无法连接服务器，请检查网络后重试', 0);
+  }
+  clearTimeout(timer);
+  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+    reauthenticate();
+    throw new ApiError('登录已过期，正在重新连接', 401);
+  }
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.toLowerCase().includes('application/json')) {
+    if (res.ok || res.status === 401 || res.status === 403) {
+      reauthenticate();
+      throw new ApiError('认证状态已失效，正在重新连接', 401);
+    }
+    throw new ApiError(`服务器暂时不可用 (${res.status || 'network'})`, res.status || 503);
+  }
   let data = null;
-  try { data = await res.json(); } catch { /* non-JSON */ }
+  try { data = JSON.parse(raw); } catch { /* non-JSON */ }
   if (res.status === 401) {
     if (data && data.auth_mode === 'entra' && data.login_url) startEntraLogin(data.login_url);
-    else showLogin(data);
+    else reauthenticate(data);
     throw new ApiError('未登录', 401, data);
   }
   if (!res.ok) throw new ApiError((data && data.error) || res.statusText, res.status, data);
@@ -95,13 +120,24 @@ function showLogin(data) {
     h('p', { class: 'muted', text: '请登录以继续' }),
     data && data.login_url
       ? h('a', { class: 'btn', href: url, text: '使用 Microsoft 账号登录' })
-      : h('p', { class: 'muted', text: '需要通过 Cloudflare Access 登录，或检查 API Token / 认证配置。' })));
+      : h('div', {},
+        h('p', { class: 'muted', text: '登录状态已失效。请重新通过 Cloudflare Access 登录。' }),
+        h('button', { class: 'btn', text: '重新连接', onclick: () => { sessionStorage.removeItem('jotledger.reauth'); location.assign(`${location.origin}${location.pathname}${location.hash}`); } }))));
+}
+
+function reauthenticate(data = null) {
+  if (data && data.auth_mode === 'entra' && data.login_url) return startEntraLogin(data.login_url);
+  const key = 'jotledger.reauth';
+  const prior = Number(sessionStorage.getItem(key) || 0);
+  if (Date.now() - prior < 30000) { showLogin(data); return; }
+  sessionStorage.setItem(key, String(Date.now()));
+  location.assign(`${location.origin}${location.pathname}${location.hash}`);
 }
 
 function startEntraLogin(loginUrl) {
   const target = new URL(loginUrl, location.origin);
   if (target.origin !== location.origin) return showLogin(null);
-  target.searchParams.set('return_to', `${location.pathname}${location.search}${location.hash}`);
+  target.searchParams.set('return_to', `${location.pathname}${location.hash}`);
   location.replace(target.toString());
 }
 
@@ -130,7 +166,11 @@ function accountOptions(withBlank = true) {
 }
 function categoryOptions(kind, withBlank = true) {
   return [...(withBlank ? [['', '自动识别']] : []),
-    ...S.categories.filter((c) => !kind || c.kind === kind).map((c) => [c.id, `${c.icon || ''} ${c.name}`.trim()])];
+    ...S.categories.filter((c) => !kind || c.kind === kind).map((c) => [c.id, categoryLabel(c)])];
+}
+function categoryLabel(c) {
+  const parent = S.categories.find((x) => x.id === c.parent_id);
+  return [c.group_name || parent?.group_name, parent?.name, c.icon, c.name].filter(Boolean).join(' / ');
 }
 function toLocalInput(iso) { return iso ? iso.slice(0, 16) : ''; }
 function fromLocalInput(v) { return v ? `${v}:00` : ''; }
@@ -176,9 +216,11 @@ async function render() {
   await guard(() => fn(view));
 }
 async function loadRefs() {
-  const [a, c] = await Promise.all([api('/api/accounts'), api('/api/categories')]);
+  const [a, c, groups, rewards] = await Promise.all([api('/api/accounts'), api('/api/categories'), api('/api/category-groups'), api('/api/reward-accounts')]);
   S.accounts = a.accounts;
   S.categories = c.categories;
+  S.categoryGroups = groups.groups;
+  S.rewardAccounts = rewards.reward_accounts;
 }
 
 // ---------- 总览 ----------
@@ -218,7 +260,8 @@ async function viewOverview(view) {
   if (sum.budgets.length) {
     const b = h('div', { class: 'card' }, h('h2', { text: '本月预算' }));
     for (const x of sum.budgets) {
-      const name = x.category_id ? (S.categories.find((c) => c.id === x.category_id) || {}).name || '分类' : '总预算';
+      const category = S.categories.find((c) => c.id === x.category_id);
+      const name = x.category_id ? (category ? categoryLabel(category) : '分类') : '总预算';
       const pct = Math.min(100, Math.round((x.spent_cents / x.limit_cents) * 100));
       const fill = h('i', {});
       fill.style.width = `${pct}%`;
@@ -257,15 +300,15 @@ function txList(list) {
   return box;
 }
 function txRow(t) {
-  const sign = t.kind === 'income' ? '+' : t.kind === 'transfer' ? '↔' : '-';
+  const sign = t.kind === 'income' || t.kind === 'reward_credit' ? '+' : t.kind === 'transfer' ? '↔' : '-';
   return h('div', { class: 'item', onclick: () => openTxDrawer(t.id) },
-    h('div', { class: 'ico', text: t.kind === 'transfer' ? '🔁' : t.category_icon || (t.kind === 'income' ? '💰' : '🧾') }),
+    h('div', { class: 'ico', text: t.kind === 'transfer' ? '🔁' : t.kind === 'reward_credit' ? '🎁' : t.category_icon || (t.kind === 'income' ? '💰' : '🧾') }),
     h('div', { class: 'grow' },
       h('div', { class: 'ellipsis' }, t.merchant,
         t.status === 'pending' ? h('span', { class: 'badge', text: '待确认' }) : null,
         t.receipt_count ? h('span', { class: 'badge gray', text: '📎' }) : null),
       h('div', { class: 'small muted ellipsis', text: [t.occurred_at.slice(5, 16).replace('T', ' '), t.kind === 'transfer' ? `${t.account_name || '账户'} → ${t.to_account_name || '账户'}` : t.category_name, t.kind === 'transfer' && t.to_amount_cents ? `${money(t.to_amount_cents, t.to_currency)}` : null].filter(Boolean).join(' · ') })),
-    h('div', { class: `amt ${t.kind === 'income' ? 'income' : t.kind === 'transfer' ? '' : 'expense'}`, text: `${sign}${money(t.amount_cents, t.currency)}` }));
+    h('div', { class: `amt ${t.kind === 'income' || t.kind === 'reward_credit' ? 'income' : t.kind === 'transfer' ? '' : 'expense'}`, text: `${sign}${money(t.amount_cents, t.currency)}` }));
 }
 
 // ---------- 记一笔 ----------
@@ -332,6 +375,13 @@ function resultCard(container, res) {
       h('strong', { class: t.kind === 'income' ? 'income' : 'expense', text: money(t.amount_cents, t.currency) })),
     h('div', { class: 'small muted', text: [t.occurred_at.replace('T', ' ').slice(0, 16), t.category_name, t.account_name].filter(Boolean).join(' · ') }),
     h('div', { class: 'btnrow' },
+      res.category_suggestion ? h('button', { class: 'btn secondary', text: `＋ 添加分类“${res.category_suggestion}”`, onclick: () => guard(async () => {
+        const existing = S.categories.find((c) => c.kind === t.kind && c.name.toLowerCase() === res.category_suggestion.toLowerCase());
+        const group = S.categoryGroups.find((g) => g.kind === t.kind);
+        const category = existing || (await api('/api/categories', { method: 'POST', body: { name: res.category_suggestion, kind: t.kind, group_id: group?.id || null } })).category;
+        await api(`/api/transactions/${t.id}`, { method: 'PATCH', body: { category_id: category.id } });
+        toast('分类已添加并应用'); await loadRefs(); render();
+      }) }) : null,
       h('button', { class: 'btn secondary', text: '编辑', onclick: () => openTxDrawer(t.id) }),
       h('button', { class: 'btn', text: '再记一笔', onclick: () => render() }))));
 }
@@ -344,6 +394,29 @@ function submitButton(label, onrun, resultBox) {
     btn.textContent = '处理中…';
     try {
       const res = await onrun();
+      if (res?.account_match_candidates?.length && res.transaction) {
+        const choices = res.account_match_candidates.map((a, i) => `${i + 1}. ${a.name}`).join('\n');
+        const selected = Number(prompt(`小票中的卡号匹配到多个账户，请选择：\n${choices}\n输入序号，0 表示暂不关联。`));
+        const chosen = res.account_match_candidates[selected - 1];
+        if (chosen) {
+          res.transaction = (await api(`/api/transactions/${res.transaction.id}`, { method: 'PATCH', body: { account_id: chosen.id } })).transaction;
+          res.notices = (res.notices || []).filter((n) => !n.startsWith('卡号匹配到多个账户'));
+        }
+      }
+      if (res?.tip_prompt && res.transaction) {
+        const entered = prompt('这个消费类别通常会有小费。小票没有明确显示小费时，请填写小费金额；留空可跳过。', '');
+        if (entered !== null && entered.trim() !== '') {
+          const tip = Number(entered.replace(/[$,\s]/g, ''));
+          if (!Number.isFinite(tip) || tip < 0) throw new Error('小费金额无效');
+          const tipCents = Math.round(tip * 100);
+          const addTipToTotal = tipCents > 0 && confirm(
+            `当前账单总额为 ${money(res.transaction.amount_cents, res.transaction.currency)}。\n\nPOS 小票金额还没包含这笔小费时，选择“确定”把小费加到账面总额。\n总额已经包含小费时，选择“取消”只保存小费拆分，避免重复计入。`
+          );
+          const body = { tip: (tipCents / 100).toFixed(2) };
+          if (addTipToTotal) body.amount = ((res.transaction.amount_cents + tipCents) / 100).toFixed(2);
+          res.transaction = (await api(`/api/transactions/${res.transaction.id}`, { method: 'PATCH', body })).transaction;
+        }
+      }
       if (res) { S.idem = null; resultCard(resultBox, res); }
     } catch (e) {
       if (e.status === 422 && e.data && e.data.draft) toast('未能识别金额，请在“手动明细”中补全');
@@ -535,7 +608,7 @@ async function openTxDrawer(id) {
     const F = {};
     const mk = (n, el) => { F[n] = el; return el; };
     const items = itemsEditor(t.items);
-    const kind = mk('kind', sel([['expense', '支出'], ['income', '收入'], ['transfer', '转账 / 换汇']], t.kind));
+    const kind = mk('kind', sel([['expense', '支出'], ['income', '收入'], ['transfer', '转账 / 换汇'], ['reward_credit', '返现账单抵扣']], t.kind));
     const transferFields = h('div', { class: 'grid3' },
       field('转入账户', mk('to_account_id', sel(accountOptions(false), t.to_account_id))),
       field('转入金额', mk('to_amount', h('input', { inputmode: 'decimal', value: cents2input(t.to_amount_cents) }))),
@@ -651,9 +724,11 @@ async function viewAccounts(view) {
       h('button', { class: 'btn secondary small', text: '转账 / 换汇', onclick: () => openTransferDrawer() }),
       h('button', { class: 'btn small', text: '＋ 添加', onclick: () => openAccountDrawer(null) }))), accBox);
 
+  view.append(sectionHead('积分 / 返现账户', '管理奖励', openRewardsDrawer));
+
   // categories
   const chips = h('div', { class: 'chips' });
-  for (const c of S.categories) chips.append(h('span', { class: 'chip', text: `${c.icon || ''} ${c.name}${c.kind === 'income' ? ' (收入)' : ''}`, onclick: () => openCategoryDrawer(c) }));
+  for (const c of S.categories) chips.append(h('span', { class: 'chip', text: `${categoryLabel(c)}${c.tip_expected ? ' · 小费' : ''}${c.kind === 'income' ? ' (收入)' : ''}`, onclick: () => openCategoryDrawer(c) }));
   view.append(sectionHead('分类', '＋ 添加', () => openCategoryDrawer(null)), h('div', { class: 'card' }, chips));
 
   // budgets
@@ -742,13 +817,127 @@ function openBalancesDrawer(a) {
   });
 }
 
-function openAccountDrawer(a) {
+function openIdentifiersDrawer(a) {
+  guard(async () => {
+    const { identifiers } = await api(`/api/accounts/${a.id}/identifiers`);
+    const list = h('div', { class: 'list' });
+    const renderRows = () => {
+      clear(list);
+      for (const item of identifiers) list.append(h('div', { class: 'item' },
+        h('div', { class: 'grow' }, h('strong', { text: `${item.kind} · ${item.brand || '卡'} · ${item.last4}` }), h('div', { class: 'small muted', text: item.label || '' })),
+        h('button', { class: 'btn danger small', text: '移除', onclick: () => guard(async () => {
+          await api(`/api/accounts/${a.id}/identifiers?id=${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+          identifiers.splice(identifiers.indexOf(item), 1); renderRows();
+        }) })));
+      if (!identifiers.length) list.append(h('p', { class: 'small muted', text: '尚未添加其他卡号。只保存卡号后四位，不保存完整卡号。' }));
+    };
+    renderRows();
+    const kind = sel([['physical', '实体卡'], ['virtual', '虚拟卡'], ['apple_pay', 'Apple Pay'], ['google_pay', 'Google Pay'], ['other', '其他']]);
+    const brand = h('input', { placeholder: 'Visa / Mastercard / Amex' });
+    const last4 = h('input', { inputmode: 'numeric', maxlength: 4, placeholder: '后四位' });
+    const label = h('input', { maxlength: 60, placeholder: '例如：手机钱包主卡' });
+    openDrawer(`${a.name} · 卡号识别项`, h('div', {}, list,
+      field('类型', kind), field('卡品牌', brand), field('卡号后四位', last4), field('备注', label),
+      h('button', { class: 'btn block', text: '添加识别项', onclick: () => guard(async () => {
+        const result = await api(`/api/accounts/${a.id}/identifiers`, { method: 'POST', body: { kind: kind.value, brand: brand.value.trim(), last4: last4.value.trim(), label: label.value.trim() } });
+        identifiers.push(result.identifier); renderRows(); last4.value = ''; label.value = '';
+      }) })));
+  });
+}
+
+function openRewardsDrawer() {
+  guard(async () => {
+    const [accounts, events] = await Promise.all([api('/api/reward-accounts'), api('/api/reward-events?limit=100')]);
+    S.rewardAccounts = accounts.reward_accounts;
+    const box = h('div', {});
+    box.append(h('p', { class: 'small muted', text: '积分、里程与返现独立于现金账户。消费估算仅供参考；账单实际奖励可单独录入和匹配。' }));
+    const list = h('div', { class: 'list' });
+    for (const reward of accounts.reward_accounts) list.append(h('div', { class: 'item' },
+      h('div', { class: 'ico', text: reward.reward_type === 'miles' ? '✈️' : reward.reward_type === 'cash' ? '💵' : '⭐' }),
+      h('div', { class: 'grow' }, h('strong', { text: reward.name }), h('div', { class: 'small muted', text: `${reward.balance_units} ${reward.unit_name} · 关联 ${reward.linked_card_count} 张卡` })),
+      h('button', { class: 'btn secondary small', text: '归档', onclick: () => guard(async () => { await api(`/api/reward-accounts/${reward.id}`, { method: 'PATCH', body: { archived: true } }); render(); }) })));
+    if (!accounts.reward_accounts.length) list.append(h('p', { class: 'small muted', text: '还没有积分或里程账户。' }));
+    const add = h('button', { class: 'btn block', text: '＋ 新建奖励账户', onclick: () => guard(async () => {
+      const name = prompt('奖励计划名称，例如 Aeroplan'); if (!name?.trim()) return;
+      const type = prompt('类型：points / miles / cash', 'points');
+      if (!['points', 'miles', 'cash'].includes(type)) throw new Error('类型请输入 points、miles 或 cash');
+      const unit = prompt('单位名称，例如 points、miles 或 CAD', type === 'miles' ? 'miles' : type === 'cash' ? 'CAD' : 'points');
+      if (!unit?.trim()) return;
+      const opening = prompt(`现有余额（${unit}），没有可填 0`, '0');
+      await api('/api/reward-accounts', { method: 'POST', body: { name: name.trim(), reward_type: type, unit_name: unit.trim(), initial_units: Number(opening || 0) } });
+      openRewardsDrawer();
+    }) });
+    const addEvent = h('button', { class: 'btn secondary block', text: '记录账单上的实际积分 / 返现', onclick: () => guard(async () => {
+      const active = S.rewardAccounts.filter((r) => !r.archived);
+      if (!active.length) { toast('请先创建奖励账户'); return; }
+      const pick = Number(prompt(`奖励账户序号：\n${active.map((r, i) => `${i + 1}. ${r.name} (${r.unit_name})`).join('\n')}`));
+      const reward = active[pick - 1]; if (!reward) return;
+      const eventType = prompt('活动类型：earned / redeemed / adjustment', 'earned');
+      if (!['earned', 'redeemed', 'adjustment'].includes(eventType)) throw new Error('活动类型无效');
+      const value = prompt(`数量（${reward.unit_name}）`, '0');
+      if (value === null || !Number.isFinite(Number(value))) return;
+      const amount = Number(value);
+      const type = reward.reward_type === 'cash' ? 'cashback' : reward.reward_type;
+      await api('/api/reward-events', { method: 'POST', body: {
+        reward_account_id: reward.id, reward_type: type, event_type: eventType,
+        units: amount, amount_cents: reward.reward_type === 'cash' ? Math.round(Math.abs(amount) * 100) : null,
+        note: '手动记录账单实际奖励',
+      } });
+      openRewardsDrawer();
+    }) });
+    const eventBox = h('div', { class: 'list' });
+    for (const event of events.reward_events) {
+      eventBox.append(h('div', { class: 'item' },
+        h('div', { class: 'grow' }, h('strong', { text: event.reward_account_name || '未关联奖励账户' }),
+          h('div', { class: 'small muted', text: `${event.occurred_at.slice(0, 10)} · ${event.event_type} · ${event.units ?? (event.amount_cents == null ? '' : cents2input(event.amount_cents))} ${event.unit_name || ''}${event.status === 'estimated' ? ' · 估算' : ''}` })),
+        !event.reward_account_id ? h('button', { class: 'btn secondary small', text: '匹配', onclick: () => guard(async () => {
+          const options = S.rewardAccounts.filter((r) => !r.archived && (event.reward_type === 'cashback' ? r.reward_type === 'cash' : r.reward_type === event.reward_type));
+          if (!options.length) { toast('请先创建对应类型的奖励账户'); return; }
+          const choice = prompt(`输入奖励账户序号：\n${options.map((r, i) => `${i + 1}. ${r.name}`).join('\n')}`);
+          const selected = options[Number(choice) - 1];
+          if (selected) { await api(`/api/reward-events?id=${encodeURIComponent(event.id)}`, { method: 'PATCH', body: { reward_account_id: selected.id } }); openRewardsDrawer(); }
+        }) }) : null));
+    }
+    box.append(list, add, addEvent, h('h3', { class: 'small', text: '奖励记录与待匹配项' }), eventBox);
+    openDrawer('奖励账户', box);
+  });
+}
+
+async function openAccountDrawer(a) {
+  let rewardSetting = null;
+  if (a?.type === 'credit') rewardSetting = (await api(`/api/accounts/${a.id}/rewards`)).setting;
   const F = {};
   const mk = (n, el) => { F[n] = el; return el; };
+  const rewardBox = h('div', { class: 'card' }, h('h3', { text: '返现与积分' }));
+  const rewardType = mk('reward_type', sel([['none', '无'], ['cashback', '现金返现'], ['points', '积分 / 里程']], rewardSetting?.reward_type || 'none'));
+  const cashback = mk('cashback_bps', h('input', { inputmode: 'decimal', value: rewardSetting?.cashback_bps != null ? (rewardSetting.cashback_bps / 100).toFixed(2) : '', placeholder: '例如 2.00%' }));
+  const pointsRate = mk('points_per_currency', h('input', { inputmode: 'decimal', value: rewardSetting?.points_per_currency ?? '', placeholder: '每消费 1 单位货币获得积分' }));
+  const rewardAccount = mk('reward_account_id', sel([['', '选择独立积分账户'], ...S.rewardAccounts.filter((r) => !r.archived && r.reward_type !== 'cash').map((r) => [r.id, `${r.name} · ${r.unit_name}`])], rewardSetting?.reward_account_id || ''));
+  const frequency = mk('settlement_frequency', sel([['statement', '随账单'], ['monthly', '每月'], ['threshold', '达到门槛'], ['manual', '手动']], rewardSetting?.settlement_frequency || 'statement'));
+  const threshold = mk('settlement_threshold', h('input', { inputmode: 'decimal', value: rewardSetting?.settlement_threshold_cents == null ? '' : cents2input(rewardSetting.settlement_threshold_cents), placeholder: '现金返现门槛' }));
+  const destination = mk('cash_destination', sel([['statement_credit', '抵扣当前信用卡账单'], ['account', '返还到其他账户'], ['manual', '手动记录']], rewardSetting?.cash_destination || 'statement_credit'));
+  const destinationAccount = mk('destination_account_id', sel([['', '选择非信用卡账户'], ...S.accounts.filter((x) => x.id !== a?.id && x.type !== 'credit').map((x) => [x.id, x.name])], rewardSetting?.destination_account_id || ''));
+  rewardBox.append(field('奖励类型', rewardType), field('现金返现率 (%)', cashback), field('积分赚取率', pointsRate), field('积分账户', rewardAccount),
+    field('结算频率', frequency), field('现金返现门槛', threshold), field('返还方式', destination), field('返还账户', destinationAccount),
+    h('p', { class: 'small muted', text: '消费返现先作为估算；账单显示的实际积分需单独记录。积分账户不改变现金余额。' }));
+  const syncRewardFields = () => {
+    const isCash = rewardType.value === 'cashback';
+    const isPoints = rewardType.value === 'points';
+    cashback.disabled = !isCash; pointsRate.disabled = !isPoints; rewardAccount.disabled = !isPoints;
+    destination.disabled = !isCash; destinationAccount.disabled = !isCash || destination.value !== 'account';
+    threshold.disabled = !isCash || frequency.value !== 'threshold';
+  };
+  rewardType.addEventListener('change', syncRewardFields);
+  frequency.addEventListener('change', syncRewardFields);
+  destination.addEventListener('change', syncRewardFields);
+  syncRewardFields();
+  const rewardWrap = h('div', { class: a && a.type !== 'credit' ? 'hidden' : '' }, rewardBox);
+  const accountType = mk('type', sel(ACCOUNT_TYPES, a ? a.type : 'credit'));
+  accountType.addEventListener('change', () => rewardWrap.classList.toggle('hidden', accountType.value !== 'credit'));
   const w = h('div', {},
     field('名称', mk('name', h('input', { value: a ? a.name : '', maxlength: 60, placeholder: '例如：RBC Visa' }))),
     h('div', { class: 'grid2' },
-      field('类型', mk('type', sel(ACCOUNT_TYPES, a ? a.type : 'credit'))),
+      field('类型', accountType),
       field('币种', mk('currency', h('input', { value: a ? a.currency : curCode(), maxlength: 3, autocapitalize: 'characters' })))),
     h('div', { class: 'grid2' },
       field('银行 / 机构', mk('institution', h('input', { value: a ? a.institution || '' : '' }))),
@@ -772,12 +961,28 @@ function openAccountDrawer(a) {
       field('年化利率 (%)', mk('annual_interest_rate', h('input', { inputmode: 'decimal', value: a ? a.annual_interest_rate ?? '' : '' }))),
       field('计息方式', mk('interest_compounding', sel([['daily', '每日复利'], ['monthly', '按月'], ['yearly', '按年']], a ? a.interest_compounding : 'monthly'))),
       field('付息日 (1-31)', mk('interest_payout_day', h('input', { inputmode: 'numeric', value: a ? a.interest_payout_day ?? '' : '' })))),
+    rewardWrap,
+    a ? h('button', { class: 'btn secondary block', text: '管理虚拟卡 / Apple Pay 后四位', onclick: () => openIdentifiersDrawer(a) }) : null,
     h('label', { class: 'row field' }, mk('is_default', h('input', { type: 'checkbox', checked: a && a.is_default })), h('span', { text: '设为默认账户' })),
     a && a.is_multicurrency ? h('button', { class: 'btn secondary block', text: '校准各币种余额', onclick: () => openBalancesDrawer(a) }) : null,
     a && a.type === 'credit' ? h('button', { class: 'btn secondary block', text: '立即还款', onclick: () => guard(async () => {
       if (!a.autopay_source_account_id) { closeDrawer(); openTransferDrawer({ to_account_id: a.id, merchant: `偿还 ${a.name}` }); return; }
       if (!confirm(`从已绑定账户偿还 ${money(a.debt_cents, a.currency)}？`)) return;
       await api(`/api/accounts/${a.id}/repay`, { method: 'POST', body: {} }); closeDrawer(); toast('还款已记录'); render();
+    }) }) : null,
+    a && a.type === 'credit' ? h('button', { class: 'btn secondary block', text: '记录实际现金返现结算', onclick: () => guard(async () => {
+      const amount = prompt('输入发卡行账单确认的现金返现金额；消费估算不会自动结算。');
+      if (amount === null || !amount.trim()) return;
+      const dollars = Number(amount.replace(/[$,\s]/g, ''));
+      if (!Number.isFinite(dollars) || dollars <= 0) throw new Error('返现金额无效');
+      const date = prompt('结算日期（YYYY-MM-DD）', new Date().toISOString().slice(0, 10));
+      if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('结算日期无效');
+      const result = await api('/api/reward-events', { method: 'POST', body: {
+        reward_type: 'cashback', event_type: 'settlement', card_account_id: a.id, amount_cents: Math.round(dollars * 100),
+        occurred_at: `${date}T12:00:00`, idempotency_key: `reward-settlement:${a.id}:${date}`,
+        note: '按发卡行实际账单确认的返现',
+      } });
+      closeDrawer(); toast(result.duplicate ? '该日期返现已记录' : '返现结算已记录'); render();
     }) }) : null,
     a && a.type !== 'credit' && a.interest_enabled ? h('button', { class: 'btn secondary block', text: '立即结息', onclick: () => guard(async () => {
       await api(`/api/accounts/${a.id}/post-interest`, { method: 'POST', body: {} }); closeDrawer(); toast('利息已记录'); render();
@@ -800,7 +1005,18 @@ function openAccountDrawer(a) {
           interest_enabled: F.interest_enabled.checked, annual_interest_rate: g('annual_interest_rate') || null,
           interest_compounding: g('interest_compounding'), interest_payout_day: g('interest_payout_day') || null,
         };
-        await api(a ? `/api/accounts/${a.id}` : '/api/accounts', { method: a ? 'PUT' : 'POST', body });
+        const saved = await api(a ? `/api/accounts/${a.id}` : '/api/accounts', { method: a ? 'PUT' : 'POST', body });
+        if (g('type') === 'credit') {
+          await api(`/api/accounts/${saved.account.id}/rewards`, { method: 'PUT', body: {
+            reward_type: g('reward_type'),
+            cashback_bps: g('cashback_bps') ? Math.round(Number(g('cashback_bps')) * 100) : null,
+            points_per_currency: g('points_per_currency') || null,
+            reward_account_id: g('reward_account_id') || null,
+            settlement_frequency: g('settlement_frequency'),
+            settlement_threshold_cents: g('settlement_threshold') ? Math.round(Number(g('settlement_threshold')) * 100) : null,
+            cash_destination: g('cash_destination'), destination_account_id: g('destination_account_id') || null,
+          } });
+        }
         closeDrawer(); toast('已保存'); render();
       }) })));
   openDrawer(a ? '编辑账户' : '添加账户', w);
@@ -809,11 +1025,33 @@ function openAccountDrawer(a) {
 function openCategoryDrawer(c) {
   const F = {};
   const mk = (n, el) => { F[n] = el; return el; };
+  const kind = mk('kind', sel([['expense', '支出'], ['income', '收入']], c ? c.kind : 'expense'));
+  const group = mk('group_id', sel([['', '不设分类组'], ...S.categoryGroups.filter((g) => g.kind === kind.value).map((g) => [g.id, g.name])], c?.group_id || ''));
+  const parent = mk('parent_id', sel([['', '顶层分类'], ...S.categories.filter((x) => x.kind === kind.value && !x.parent_id && x.id !== c?.id).map((x) => [x.id, categoryLabel(x)])], c?.parent_id || ''));
+  const syncTree = () => {
+    const groups = S.categoryGroups.filter((g) => g.kind === kind.value).map((g) => [g.id, g.name]);
+    const parents = S.categories.filter((x) => x.kind === kind.value && !x.parent_id && x.id !== c?.id).map((x) => [x.id, categoryLabel(x)]);
+    const selectedGroup = group.value; const selectedParent = parent.value;
+    clear(group); group.append(h('option', { value: '', text: '不设分类组' }));
+    groups.forEach(([id, name]) => group.append(h('option', { value: id, text: name, selected: id === selectedGroup })));
+    clear(parent); parent.append(h('option', { value: '', text: '顶层分类' }));
+    parents.forEach(([id, name]) => parent.append(h('option', { value: id, text: name, selected: id === selectedParent })));
+    group.disabled = !!parent.value;
+  };
+  kind.addEventListener('change', syncTree);
+  parent.addEventListener('change', syncTree);
   const w = h('div', {},
     field('名称', mk('name', h('input', { value: c ? c.name : '', maxlength: 40 }))),
     h('div', { class: 'grid2' },
       field('英文名（可选，便于 AI 匹配）', mk('name_en', h('input', { value: c ? c.name_en || '' : '' }))),
-      field('类型', mk('kind', sel([['expense', '支出'], ['income', '收入']], c ? c.kind : 'expense')))),
+      field('类型', kind), field('分类组', group), field('上级分类', parent)),
+    h('label', { class: 'row field' }, mk('tip_expected', h('input', { type: 'checkbox', checked: !!c?.tip_expected })), h('span', { text: '此分类通常会有小费' })),
+    h('button', { class: 'btn secondary small', text: '＋ 新建分类组', onclick: () => guard(async () => {
+      const name = prompt('分类组名称');
+      if (!name?.trim()) return;
+      await api('/api/category-groups', { method: 'POST', body: { name: name.trim(), kind: kind.value } });
+      const groups = await api('/api/category-groups'); S.categoryGroups = groups.groups; syncTree();
+    }) }),
     h('div', { class: 'grid2' },
       field('图标 (emoji)', mk('icon', h('input', { value: c ? c.icon || '' : '', maxlength: 4 }))),
       field('颜色 (#RRGGBB)', mk('color', h('input', { value: c ? c.color || '' : '', maxlength: 7 })))),
@@ -823,7 +1061,8 @@ function openCategoryDrawer(c) {
         await api(`/api/categories/${c.id}`, { method: 'DELETE' }); closeDrawer(); render();
       }) }) : null,
       h('button', { class: 'btn', text: '保存', onclick: () => guard(async () => {
-        const body = Object.fromEntries(Object.entries(F).map(([k, el]) => [k, el.value.trim()]));
+        const body = Object.fromEntries(Object.entries(F).filter(([k]) => !['kind', 'group_id', 'parent_id', 'tip_expected'].includes(k)).map(([k, el]) => [k, el.value.trim()]));
+        body.kind = kind.value; body.group_id = parent.value ? null : (group.value || null); body.parent_id = parent.value || null; body.tip_expected = F.tip_expected.checked;
         await api(c ? `/api/categories/${c.id}` : '/api/categories', { method: c ? 'PUT' : 'POST', body });
         closeDrawer(); toast('已保存'); render();
       }) })));
@@ -1153,8 +1392,7 @@ function parseLedgerWorkbook(sheets) {
 }
 
 function categoryName(category) {
-  const parent = S.categories.find((c) => c.id === category.parent_id);
-  return parent ? `${parent.name} / ${category.name}` : category.name;
+  return categoryLabel(category);
 }
 
 function matchImportCategory(label, kind) {
@@ -1163,7 +1401,11 @@ function matchImportCategory(label, kind) {
   const candidates = S.categories.filter((c) => c.kind === kind && c.name === parts[parts.length - 1]);
   const exact = candidates.filter((c) => {
     const parent = S.categories.find((p) => p.id === c.parent_id);
-    return parts.length < 2 || (parent && parent.name === parts[0]);
+    const groupName = c.group_name || parent?.group_name || '';
+    const path = [groupName, parent?.name, c.name].filter(Boolean);
+    if (parts.length === 1) return c.name === parts[0] && !parent;
+    if (parts.length === 2 && parent?.name === parts[0]) return c.name === parts[1];
+    return path.length === parts.length && path.every((part, i) => part === parts[i]);
   });
   return exact.length === 1 ? exact[0].id : null;
 }
@@ -1210,11 +1452,59 @@ async function startSpreadsheetImport(file) {
     accountBlock.append(h('p', { class: 'small muted', text: '普通交易可不关联账户；转账必须匹配两个现有账户。若文件里的账户尚未建档，请先添加账户再导入。' }));
     for (const label of accountLabels) {
       const match = S.accounts.filter((a) => a.name === label);
-      const options = [['', '不关联（转账必须选择）'], ...S.accounts.map((a) => [a.id, `${a.name} · ${a.currency}${a.archived ? ' · 已归档' : ''}`])];
+      const options = [['', '不关联（转账必须选择）'], ...S.accounts.map((a) => [a.id, `${a.name} · ${a.currency}${a.archived ? ' · 已归档' : ''}`]), ['__create__', `＋ 创建账户“${label}”`]];
       const input = sel(options, match.length === 1 ? match[0].id : '');
-      input.addEventListener('change', markMappingsChanged);
+      const createBox = h('div', { class: 'card hidden' });
+      const newName = h('input', { value: label, maxlength: 60 });
+      const newType = sel(ACCOUNT_TYPES, /visa|mastercard|amex|信用卡/i.test(label) ? 'credit' : 'checking');
+      const newCurrency = h('input', { value: curCode(), maxlength: 3, autocapitalize: 'characters' });
+      const newInstitution = h('input', { placeholder: '银行 / 机构（可空）' });
+      const newBrand = h('input', { placeholder: 'Visa / Mastercard / Amex（可空）' });
+      const newLast4 = h('input', { inputmode: 'numeric', maxlength: 4, placeholder: '主卡后四位（可空）' });
+      const newBalance = h('input', { inputmode: 'decimal', value: '0.00', placeholder: '导入范围之前的期初余额' });
+      const newLimit = h('input', { inputmode: 'decimal', placeholder: '信用额度（可空）' });
+      const billingDay = h('input', { inputmode: 'numeric', placeholder: '账单日 1-31（可空）' });
+      const dueDay = h('input', { inputmode: 'numeric', placeholder: '还款日 1-31（可空）' });
+      const lowBalance = h('input', { inputmode: 'decimal', placeholder: '低余额提醒（可空）' });
+      const multiCurrency = h('input', { type: 'checkbox' });
+      const autopayEnabled = h('input', { type: 'checkbox' });
+      const autopaySource = sel([['', '选择还款来源'], ...S.accounts.map((a) => [a.id, a.name])]);
+      const autopayMode = sel([['full', '全额还款'], ['fixed', '固定金额']]);
+      const autopayFixed = h('input', { inputmode: 'decimal', placeholder: '固定还款金额' });
+      const interestEnabled = h('input', { type: 'checkbox' });
+      const interestRate = h('input', { inputmode: 'decimal', placeholder: '年化利率 (%)' });
+      const interestCompounding = sel([['daily', '每日复利'], ['monthly', '按月'], ['yearly', '按年']]);
+      const interestDay = h('input', { inputmode: 'numeric', placeholder: '付息日 1-31' });
+      const more = h('details', { open: true }, h('summary', { text: '新账户详细选项' }),
+        field('类型', newType), field('币种', newCurrency), field('银行 / 机构', newInstitution), field('卡品牌', newBrand),
+        field('主卡后四位', newLast4), field('期初余额（导入范围之前）', newBalance), field('信用额度', newLimit),
+        field('账单日', billingDay), field('还款日', dueDay), field('低余额提醒', lowBalance),
+        h('label', { class: 'row field' }, multiCurrency, h('span', { text: '启用多币种余额' })),
+        h('h4', { class: 'small', text: '信用卡自动还款' }),
+        h('label', { class: 'row field' }, autopayEnabled, h('span', { text: '启用到期自动还款' })),
+        field('还款来源', autopaySource), field('还款方式', autopayMode), field('固定还款金额', autopayFixed),
+        h('h4', { class: 'small', text: '储蓄账户计息' }),
+        h('label', { class: 'row field' }, interestEnabled, h('span', { text: '启用自动计息' })),
+        field('年化利率 (%)', interestRate), field('计息方式', interestCompounding), field('付息日', interestDay));
+      const createButton = h('button', { class: 'btn secondary block', text: '创建并映射账户', onclick: () => guard(async () => {
+        const saved = await api('/api/accounts', { method: 'POST', body: {
+          name: newName.value.trim(), type: newType.value, currency: newCurrency.value.trim().toUpperCase(), institution: newInstitution.value.trim(),
+          card_brand: newBrand.value.trim(), last4: newLast4.value.trim(), balance: newBalance.value.trim() || '0', billing_day: billingDay.value.trim() || null,
+          credit_limit: newLimit.value.trim() || null, payment_due_day: dueDay.value.trim() || null, low_balance_alert: lowBalance.value.trim() || null,
+          is_multicurrency: multiCurrency.checked, autopay_enabled: autopayEnabled.checked, autopay_source_account_id: autopaySource.value || null,
+          autopay_mode: autopayMode.value, autopay_fixed: autopayFixed.value.trim() || null,
+          interest_enabled: interestEnabled.checked, annual_interest_rate: interestRate.value.trim() || null,
+          interest_compounding: interestCompounding.value, interest_payout_day: interestDay.value.trim() || null,
+        } });
+        S.accounts.push(saved.account); accountById.set(saved.account.id, saved.account);
+        input.append(h('option', { value: saved.account.id, text: `${saved.account.name} · ${saved.account.currency}` }));
+        input.value = saved.account.id; createBox.classList.add('hidden'); markMappingsChanged();
+        toast(`已创建账户：${saved.account.name}`);
+      }) });
+      createBox.append(field('账户名称', newName), more, createButton);
+      input.addEventListener('change', () => { createBox.classList.toggle('hidden', input.value !== '__create__'); markMappingsChanged(); });
       accountInputs.set(label, input);
-      accountBlock.append(field(label, input));
+      accountBlock.append(field(label, input), createBox);
     }
   }
   const categoryBlock = h('div', {});
@@ -1500,20 +1790,33 @@ async function aiSettingsCards(view) {
   const withLedger = h('input', { type: 'checkbox' });
   view.append(spreadsheetImportCard(), h('div', { class: 'card' }, h('h2', { text: '数据导出与个人密钥保险库' }),
     h('h3', { class: 'small', text: '① 数据库备份（不含任何密钥）' }),
-    h('p', { class: 'small muted', text: '账户、分类、账单、明细、小票指针、周期规则、预算与 AI 用量。小票图片文件本身在 R2，不在备份内。' }),
+    h('p', { class: 'small muted', text: '账户、分类树、返现 / 积分、卡号识别项、账单、明细、小票指针、周期规则、预算与 AI 用量。小票图片文件本身在 R2，不在备份内。' }),
     h('div', { class: 'btnrow' },
       h('button', { class: 'btn secondary', text: '导出数据库', onclick: () => guard(async () => {
         await downloadFrom('/api/export/database', {}, 'jotledger-db.json'); toast('已导出');
       }) }),
       h('button', { class: 'btn secondary', text: '导入恢复', onclick: () => pickJsonFile(async (obj) => {
-        if (!confirm('导入将按 ID 写入/覆盖你自己的同 ID 数据（不会删除现有数据）。继续？')) return;
-        const r = await api('/api/import/database', { method: 'POST', body: obj });
-        const imported = Object.values(r.imported).filter((n) => Number.isFinite(n)).reduce((a, b) => a + b, 0);
-        const skipped = r.imported.skipped || {};
-        toast(`已导入 ${imported} 行，跳过 ${Number(skipped.transactions || 0) + Number(skipped.receipts || 0)} 项`); render();
+        const preview = await api('/api/import/database', { method: 'POST', body: { ...obj, preview: true } });
+        const controls = new Map();
+        const mappingBox = h('div', {}, h('p', { class: 'small muted', text: '账户可以映射到兼容的现有账户，或创建新账户。若目标账户已有交易，完整账本不能合并到该账户，请选择创建。' }));
+        for (const source of preview.accounts) {
+          const compatible = preview.existing_accounts.filter((target) => target.type === source.type && (target.currency === source.currency || target.is_multicurrency));
+          const same = compatible.find((target) => target.id === source.id);
+          const control = sel([['create', `＋ 创建新账户“${source.name}”`], ...compatible.map((target) => [target.id, `${target.name} · ${target.currency}${target.archived ? ' · 已归档' : ''}`])], same?.id || 'create');
+          controls.set(source.id, control); mappingBox.append(field(`${source.name} · ${source.type} · ${source.currency}`, control));
+        }
+        openDrawer('数据库备份账户匹配', h('div', {}, mappingBox,
+          h('button', { class: 'btn block', text: '确认导入数据库备份', onclick: () => guard(async () => {
+            if (!confirm('导入会按你的账户选择恢复分类、奖励设置和账单；同 ID 记录会更新，不会删除已有数据。继续？')) return;
+            const account_map = Object.fromEntries([...controls].map(([id, control]) => [id, control.value]));
+            const r = await api('/api/import/database', { method: 'POST', body: { ...obj, account_map } });
+            const imported = Object.values(r.imported).filter((n) => Number.isFinite(n)).reduce((a, b) => a + b, 0);
+            const skipped = r.imported.skipped || {};
+            toast(`已导入 ${imported} 行，跳过 ${Number(skipped.transactions || 0) + Number(skipped.receipts || 0)} 项`); closeDrawer(); render();
+          }) })));
       }) })),
     h('h3', { class: 'small', style: 'margin-top:16px', text: '② 个人数据与密钥保险库' }),
-    h('p', { class: 'small muted', text: '包含个人资料、AI 设置与 API Key、Token 元数据（Token 明文无法找回）。设置密码后以 PBKDF2 + AES-256-GCM 加密。' }),
+    h('p', { class: 'small muted', text: '始终包含个人资料、账户定义、卡号别名、奖励账户、返现设置与分类结构；勾选账本后再包含余额、交易及奖励事件。Token 仅导出元数据。设置密码后以 PBKDF2 + AES-256-GCM 加密。' }),
     field('保险库密码（导出加密 / 导入解密）', pass),
     h('label', { class: 'row small', style: 'margin-bottom:8px' }, withLedger, h('span', { text: '同时包含完整账本数据' })),
     h('div', { class: 'btnrow' },
@@ -1527,9 +1830,28 @@ async function aiSettingsCards(view) {
         toast(p ? '已加密导出' : '已明文导出，请妥善保管');
       }) }),
       h('button', { class: 'btn secondary', text: '导入恢复', onclick: () => pickJsonFile(async (obj) => {
-        if (!confirm('导入将恢复 AI 设置（含 Key）、个人资料及可选账本数据。继续？')) return;
-        await api('/api/import/personal-vault', { method: 'POST', body: { vault: obj, passphrase: pass.value } });
-        toast('保险库已恢复'); render();
+        const preview = await api('/api/import/personal-vault', { method: 'POST', body: { vault: obj, passphrase: pass.value, preview: true } });
+        const mappingBox = h('div', {});
+        const controls = new Map();
+        if (preview.accounts.length) {
+          mappingBox.append(h('p', { class: 'small muted', text: preview.include_ledger
+            ? '完整账本恢复会覆盖所选同一账户的账本余额。已有独立交易历史的账户不允许合并；选“创建新账户”可保留原账本。'
+            : '只恢复账户定义，不恢复导出时余额；新账户余额设为 0，现有账户余额保留。' }));
+          for (const source of preview.accounts) {
+            const compatible = preview.existing_accounts.filter((target) => target.type === source.type && (target.currency === source.currency || target.is_multicurrency));
+            const same = compatible.find((target) => target.id === source.id);
+            const control = sel([['create', `＋ 创建新账户“${source.name}”`], ...compatible.map((target) => [target.id, `${target.name} · ${target.currency}${target.archived ? ' · 已归档' : ''}`])], same?.id || 'create');
+            controls.set(source.id, control);
+            mappingBox.append(field(`${source.name} · ${source.type} · ${source.currency}`, control));
+          }
+        }
+        openDrawer('保险库账户匹配', h('div', {}, mappingBox,
+          h('button', { class: 'btn block', text: '确认恢复保险库', onclick: () => guard(async () => {
+            if (!confirm('导入将恢复 AI 设置（含 Key）、个人资料、账户定义及可选账本数据。继续？')) return;
+            const account_map = Object.fromEntries([...controls].map(([id, control]) => [id, control.value]));
+            const result = await api('/api/import/personal-vault', { method: 'POST', body: { vault: obj, passphrase: pass.value, account_map } });
+            toast(`保险库已恢复 · 账户 ${result.restored.accounts || result.restored.ledger?.accounts || 0}`); closeDrawer(); render();
+          }) })));
       }) }))));
 }
 
@@ -1541,10 +1863,10 @@ function row(k, v) {
 async function boot() {
   document.querySelectorAll('#tabbar button').forEach((b) => b.addEventListener('click', () => go(b.dataset.tab)));
   try {
-    const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
-    S.me = await res.json();
+    S.me = await api('/api/auth/me');
+    sessionStorage.removeItem('jotledger.reauth');
   } catch {
-    toast('无法连接服务器');
+    toast('无法连接服务器，请检查网络后重试');
     return;
   }
   if (!S.me.authenticated) {
@@ -1557,3 +1879,21 @@ async function boot() {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
 boot();
+
+let lastSessionCheck = 0;
+async function revalidateSession() {
+  if (document.hidden || Date.now() - lastSessionCheck < 30000) return;
+  lastSessionCheck = Date.now();
+  try {
+    const state = await api('/api/auth/me');
+    if (state.authenticated) {
+      S.me = state;
+      sessionStorage.removeItem('jotledger.reauth');
+    }
+  } catch (e) {
+    if (e.status !== 401) toast(e.message || '连接中断，请重试');
+  }
+}
+window.addEventListener('pageshow', revalidateSession);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) revalidateSession(); });
+window.addEventListener('online', revalidateSession);

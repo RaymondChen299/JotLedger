@@ -197,6 +197,21 @@ const RESPONSE_SCHEMA = {
     account_hint: STR,
     card_brand: STR,
     card_last4: STR,
+    reward_activity: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          reward_type: { type: 'STRING', enum: ['points', 'miles', 'cashback'] },
+          event_type: { type: 'STRING', enum: ['earned', 'redeemed', 'adjustment', 'settlement'] },
+          program_name: STR,
+          units: NUM,
+          unit_name: STR,
+          amount: NUM,
+        },
+        required: ['reward_type', 'event_type'],
+      },
+    },
     settled_amount: NUM,
     settled_currency: STR,
     receipt_exchange_rate: NUM,
@@ -230,6 +245,7 @@ function systemPrompt(ctx) {
     '- "occurred_at" is ISO 8601 local time (YYYY-MM-DDTHH:MM:SS) resolved against today; null if unknown.',
     `- "category_name" must be one of: ${ctx.categoryNames.join(', ') || '(none)'}; pick the closest, else null.`,
     '- Extract card_brand and card_last4 separately when visible. Keep account_hint for a bank/account label or compatibility.',
+    '- Extract points, miles and issuer reward changes only into reward_activity. Never put reward points or their cash-like valuation into amount/subtotal/tax/tip. The purchase amount is the cash amount actually charged. Use program_name and unit_name when visible; units may be negative for a redemption or deduction.',
     '- If a receipt shows the original charged amount and a different settled amount/currency, put the original in amount/currency and the posted amount in settled_amount/settled_currency. Extract receipt_exchange_rate only when printed.',
     '- "payment_method": e.g. Apple Pay, credit card, debit, cash, WeChat, Alipay; else null.',
     '- "line_items": itemized lines if clearly present on a receipt, else [].',
@@ -318,6 +334,14 @@ export function normalizeParsed(raw, { tz, defaultCurrency, symbolMap = null }) 
     account_hint: str(raw.account_hint, 60),
     card_brand: str(raw.card_brand, 40)?.toLowerCase() || null,
     card_last4: /^\d{4}$/.test(last4) ? last4 : null,
+    reward_activity: (Array.isArray(raw.reward_activity) ? raw.reward_activity : []).slice(0, 20).map((event) => ({
+      reward_type: ['points', 'miles', 'cashback'].includes(event.reward_type) ? event.reward_type : 'points',
+      event_type: ['earned', 'redeemed', 'adjustment', 'settlement'].includes(event.event_type) ? event.event_type : 'earned',
+      program_name: str(event.program_name, 80),
+      units: event.units == null ? null : Number(event.units),
+      unit_name: str(event.unit_name, 24),
+      amount_cents: absCents(event.amount),
+    })).filter((event) => event.units === null || Number.isFinite(event.units)),
     settled_amount_cents: settledAmount,
     settled_currency: /^[A-Z]{3}$/.test(settledCode) ? settledCode : null,
     receipt_exchange_rate: Number.isFinite(exchange) && exchange > 0 ? exchange : null,
@@ -547,7 +571,10 @@ export async function extractTransaction(env, user, { text, audio, file, categor
     const { obj, model } = await callGemini(
       key,
       models,
-      { tz, today, defaultCurrency, symbolMap, categoryNames: categories.filter((c) => c.kind === 'expense' || c.kind === 'income').map((c) => c.name) },
+      { tz, today, defaultCurrency, symbolMap, categoryNames: categories.filter((c) => c.kind === 'expense' || c.kind === 'income').map((c) => {
+        const parent = categories.find((candidate) => candidate.id === c.parent_id);
+        return [c.group_name, parent?.name, c.name].filter(Boolean).join(' / ');
+      }) },
       { text, audio, file }
     );
     if (model !== modelUsed) await recordModelUsed(env, user.id, period.period_key, model);

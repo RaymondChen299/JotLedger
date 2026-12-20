@@ -1,6 +1,6 @@
 // Unified ingest endpoint: POST /api/ingest (JSON or multipart) and GET /api/ai/usage.
 import {
-  json, errorResponse, readJson, pickCents, str, parseTags, normalizeOccurredAt, HttpError, base64ToBytes,
+  json, errorResponse, readJson, pickCents, str, parseTags, normalizeOccurredAt, HttpError, base64ToBytes, uuid, nowIso,
 } from '../utils.js';
 import { extractTransaction, getAiUsage, guessCategoryName } from '../ai.js';
 import {
@@ -79,7 +79,7 @@ function normalizedBrand(value) {
   return s || null;
 }
 
-function matchAccount(accounts, { hint = null, brand = null, last4 = null } = {}) {
+function matchAccount(accounts, identifiers, { hint = null, brand = null, last4 = null } = {}) {
   const h = str(hint, 80)?.toLowerCase() || '';
   const digits = String(last4 || '').replace(/\D/g, '').slice(-4) || /(\d{4})(?!.*\d)/.exec(h)?.[1] || null;
   const wantedBrand = normalizedBrand(brand || h);
@@ -88,22 +88,25 @@ function matchAccount(accounts, { hint = null, brand = null, last4 = null } = {}
     return s.length >= 2 && (s.includes(a) || a.includes(s));
   };
   const scored = accounts.map((account) => {
+    const aliases = identifiers.filter((identifier) => identifier.account_id === account.id);
     const accountBrand = normalizedBrand(account.card_brand || account.name || account.institution);
-    const lastMatches = !!digits && account.last4 === digits;
+    const aliasMatches = !!digits && aliases.filter((x) => x.last4 === digits && (!wantedBrand || !x.brand || normalizedBrand(x.brand) === wantedBrand));
+    const lastMatches = !!digits && (account.last4 === digits || aliasMatches.length > 0);
     const brandMatches = !!wantedBrand && accountBrand === wantedBrand;
     const name = String(account.name || '').toLowerCase();
     const institution = String(account.institution || '').toLowerCase();
     const exactName = !!h && name === h;
     const fuzzyName = !!h && (fuzzy(h, name) || fuzzy(h, institution));
-    const score = lastMatches && brandMatches ? 100 : lastMatches ? 80 : exactName ? 60 : fuzzyName ? 40 : brandMatches ? 25 : 0;
-    return { account, score };
-  }).filter((x) => x.score > 0)
+    const score = lastMatches && brandMatches ? 120 : aliasMatches.length && brandMatches ? 115 : lastMatches ? 100 : exactName ? 60 : fuzzyName ? 40 : brandMatches ? 25 : 0;
+    return { account, score, matched_by_last4: lastMatches };
+  }).filter((x) => x.score > 0 && (!digits || x.matched_by_last4))
     .sort((a, b) => b.score - a.score || Number(b.account.is_default) - Number(a.account.is_default));
-  if (!scored.length) return null;
-  if (scored[0].score === 25 && scored.filter((x) => x.score === 25).length > 1) {
-    return scored.find((x) => x.account.is_default)?.account || null;
+  if (!scored.length) return { account: null, candidates: [], ambiguous: false };
+  const tied = scored.filter((x) => x.score === scored[0].score);
+  if (tied.length > 1 && (digits || scored[0].score >= 60)) {
+    return { account: null, candidates: tied.map((x) => x.account), ambiguous: true };
   }
-  return scored[0].account;
+  return { account: scored[0].account, candidates: [], ambiguous: false };
 }
 
 function matchCategory(categories, name, kind) {
@@ -151,12 +154,14 @@ async function ingest(ctx) {
     throw new HttpError(400, 'Provide at least one of: text, audio, image/file, or amount');
   }
 
-  const [catRes, accRes] = await env.DB.batch([
+  const [catRes, accRes, identifierRes] = await env.DB.batch([
     env.DB.prepare('SELECT * FROM categories WHERE user_id = ? ORDER BY sort_order').bind(user.id),
     env.DB.prepare('SELECT * FROM accounts WHERE user_id = ? AND archived = 0 ORDER BY is_default DESC, created_at').bind(user.id),
+    env.DB.prepare('SELECT account_id, kind, brand, last4, label FROM account_identifiers WHERE user_id = ?').bind(user.id),
   ]);
   const categories = catRes.results;
   const accounts = accRes.results;
+  const identifiers = identifierRes.results;
 
   // 3. AI / fallback extraction. Skipped when the caller already gave merchant + amount and only free text.
   const needAi = hasMedia || (text && !(explicitMerchant && explicitAmount != null));
@@ -229,15 +234,21 @@ async function ingest(ctx) {
   }
 
   let account = null;
+  let accountCandidates = [];
   if (f.account_id) {
     account = accounts.find((a) => a.id === f.account_id);
     if (!account) throw new HttpError(400, 'account_id not found');
   } else {
-    account = matchAccount(accounts, { hint: f.card || P.account_hint, brand: P.card_brand, last4: P.card_last4 })
-      || accounts.find((a) => a.is_default) || accounts[0] || null;
+    const found = matchAccount(accounts, identifiers, { hint: f.card || P.account_hint, brand: P.card_brand, last4: P.card_last4 });
+    account = found.account;
+    accountCandidates = found.candidates;
+    const hasLast4Hint = !!P.card_last4 || /\d{4}/.test(String(f.card || P.account_hint || ''));
+    if (!account && !found.ambiguous && !hasLast4Hint) account = accounts.find((a) => a.is_default) || accounts[0] || null;
+    if (found.ambiguous) notices.push(`卡号匹配到多个账户（${accountCandidates.map((a) => a.name).join('、')}），已留空，请在账单中选择。`);
   }
 
   let category = null;
+  let categorySuggestion = null;
   if (f.category_id) {
     category = categories.find((c) => c.id === f.category_id);
     if (!category) throw new HttpError(400, 'category_id not found');
@@ -246,6 +257,7 @@ async function ingest(ctx) {
       || matchCategory(categories, guessCategoryName(`${explicitMerchant || P.merchant || ''} ${text || ''}`, kind), kind)
       || categories.find((c) => c.kind === kind && c.name_en === (kind === 'income' ? 'Other income' : 'Other'))
       || null;
+    if (!matchCategory(categories, P.category_name, kind) && P.category_name) categorySuggestion = str(P.category_name, 40);
   }
 
   const lineItems = f.line_items !== undefined && f.line_items !== ''
@@ -300,8 +312,33 @@ async function ingest(ctx) {
   }
   if (!input.merchant) input.merchant = '未知商户';
 
+  const tipPrompt = input.kind === 'expense' && input.tip_cents == null && !!category && (
+    !!category.tip_expected || /餐饮|餐馆|外卖|咖啡|餐厅|restaurant|dining|food delivery|cafe|taxi|rideshare|hair|salon|spa|hotel|service/i.test(`${category.name} ${category.name_en || ''}`)
+  );
+  if (tipPrompt) notices.push('此类别通常有小费但未识别到，请在网页记录中核对小费金额。');
   if (f.auto_save !== undefined && truthyFalse(f.auto_save)) {
-    return json({ draft: draftView(input), ai_used: aiUsed, ai_notice: aiNotice, notices });
+    return json({ draft: draftView(input), ai_used: aiUsed, ai_notice: aiNotice, notices, tip_prompt: tipPrompt, account_match_candidates: accountCandidates.map((a) => ({ id: a.id, name: a.name })) });
+  }
+
+  const recognizedRewards = [];
+  if (Array.isArray(P.reward_activity)) {
+    const { results: rewardAccounts } = await env.DB.prepare('SELECT id, name, reward_type, unit_name FROM reward_accounts WHERE user_id = ? AND archived = 0').bind(user.id).all();
+    for (const event of P.reward_activity) {
+      const matches = rewardAccounts.filter((r) => event.program_name && r.name.toLowerCase() === event.program_name.toLowerCase() && (event.reward_type === 'cashback' ? r.reward_type === 'cash' : r.reward_type === event.reward_type));
+      const reward = matches.length === 1 ? matches[0] : null;
+      if (!reward) notices.push(`识别到${event.program_name || '未命名'}${event.unit_name || event.reward_type}变动，但无法唯一匹配积分账户；已保留待关联信息。`);
+      let units = event.units == null ? null : event.event_type === 'redeemed' ? -Math.abs(event.units) : event.event_type === 'earned' ? Math.abs(event.units) : event.units;
+      if (units == null && reward?.reward_type === 'cash' && event.amount_cents != null) units = event.amount_cents / 100;
+      recognizedRewards.push({
+        reward_account_id: reward?.id || null,
+        reward_type: event.reward_type,
+        event_type: event.event_type,
+        units,
+        amount_cents: event.amount_cents,
+        unit_name: reward?.unit_name || event.unit_name,
+        note: event.program_name || 'AI识别的奖励活动',
+      });
+    }
   }
 
   // 5. Persist receipt (R2 object or external pointer), then the transaction.
@@ -324,9 +361,11 @@ async function ingest(ctx) {
       if (!ref) throw new HttpError(400, 'Invalid receipt_ref_type / receipt_ref_value');
       receipts.push(ref);
     }
-    const { transaction, duplicate } = await createTransaction(env, user, input, { receipts });
+    const { transaction, duplicate } = await createTransaction(env, user, input, { receipts, recognizedRewards });
     if (duplicate) await deleteReceiptObjects(env, receipts);
-    return json({ transaction, duplicate, ai_used: aiUsed, ai_notice: aiNotice, notices }, duplicate ? 200 : 201);
+    return json({ transaction, duplicate, ai_used: aiUsed, ai_notice: aiNotice, notices, tip_prompt: !duplicate && tipPrompt,
+      category_suggestion: !duplicate ? categorySuggestion : null,
+      account_match_candidates: accountCandidates.map((a) => ({ id: a.id, name: a.name })) }, duplicate ? 200 : 201);
   } catch (e) {
     await deleteReceiptObjects(env, receipts);
     throw e;

@@ -5,8 +5,9 @@ import {
 } from '../utils.js';
 import { receiptView, deleteReceiptObjects, receiptInsertStmt } from '../storage.js';
 import { getRate, loadCurrencySettings } from '../fx.js';
+import { estimatedRewardStmts, recognizedRewardStmts } from './rewards.js';
 
-const KINDS = ['expense', 'income', 'transfer'];
+const KINDS = ['expense', 'income', 'transfer', 'reward_credit'];
 const STATUSES = ['confirmed', 'pending'];
 
 // ---------- Shaping ----------
@@ -24,9 +25,12 @@ export function txView(row, { withRaw = false } = {}) {
 
 export async function getTransactionFull(env, userId, id) {
   const row = await env.DB.prepare(
-    `SELECT t.*, c.name AS category_name, c.icon AS category_icon, a.name AS account_name, ta.name AS to_account_name
+    `SELECT t.*, CASE WHEN c.id IS NULL THEN NULL ELSE COALESCE(g.name || ' / ', '') || COALESCE(pc.name || ' / ', '') || c.name END AS category_name,
+       c.icon AS category_icon, a.name AS account_name, ta.name AS to_account_name
      FROM transactions t
      LEFT JOIN categories c ON c.id = t.category_id AND c.user_id = t.user_id
+     LEFT JOIN categories pc ON pc.id = c.parent_id AND pc.user_id = c.user_id
+     LEFT JOIN category_groups g ON g.id = COALESCE(c.group_id, pc.group_id) AND g.user_id = c.user_id
      LEFT JOIN accounts a ON a.id = t.account_id AND a.user_id = t.user_id
      LEFT JOIN accounts ta ON ta.id = t.to_account_id AND ta.user_id = t.user_id
      WHERE t.id = ? AND t.user_id = ?`
@@ -72,7 +76,7 @@ export function itemsFromBody(list) {
 export function applyBody(input, body, user) {
   const out = { ...input };
   if (body.kind !== undefined) {
-    if (!KINDS.includes(body.kind)) throw new HttpError(400, 'kind must be expense, income, or transfer');
+    if (!KINDS.includes(body.kind)) throw new HttpError(400, 'kind must be expense, income, transfer, or reward_credit');
     out.kind = body.kind;
   }
   if (body.merchant !== undefined) out.merchant = str(body.merchant, 120);
@@ -146,7 +150,7 @@ export function deriveBreakdown(i) {
 
 async function loadAccount(env, userId, id) {
   if (!id) return null;
-  return env.DB.prepare('SELECT id, currency, balance_cents, is_multicurrency FROM accounts WHERE id = ? AND user_id = ?').bind(id, userId).first();
+  return env.DB.prepare('SELECT id, type, currency, balance_cents, is_multicurrency FROM accounts WHERE id = ? AND user_id = ?').bind(id, userId).first();
 }
 
 function accountLegStmts(env, user, account, currency, amountCents, baseCents, direction, now) {
@@ -181,7 +185,7 @@ function accountLegStmts(env, user, account, currency, amountCents, baseCents, d
 function balanceStmts(env, user, input, accounts, direction, now) {
   if (input.status === 'pending' || input._skip_balance) return [];
   if (direction < 0 && input.fx_source === 'legacy_untracked') return [];
-  const sourceSign = input.kind === 'income' ? 1 : -1;
+  const sourceSign = input.kind === 'income' || input.kind === 'reward_credit' ? 1 : -1;
   const stmts = accountLegStmts(env, user, accounts[0], input.currency, input.amount_cents, input.base_amount_cents, direction * sourceSign, now);
   if (input.kind === 'transfer') {
     const toAmount = input.to_amount_cents ?? input.amount_cents;
@@ -255,7 +259,7 @@ function itemStmts(env, userId, txId, items) {
  * Create a transaction atomically (transaction + items + receipt rows + account balance).
  * Honors idempotency_key: returns { duplicate: true } with the existing record.
  */
-export async function createTransaction(env, user, rawInput, { receipts = [] } = {}) {
+export async function createTransaction(env, user, rawInput, { receipts = [], recognizedRewards = [] } = {}) {
   const draft = { ...baseInput(user), ...rawInput };
   if (draft.kind === 'transfer') {
     if (rawInput.currency === undefined && draft.account_id) {
@@ -297,6 +301,7 @@ export async function createTransaction(env, user, rawInput, { receipts = [] } =
     loadAccount(env, user.id, input.account_id),
     loadAccount(env, user.id, input.kind === 'transfer' ? input.to_account_id : null),
   ]);
+  if (input.kind === 'reward_credit' && accounts[0]?.type !== 'credit') throw new HttpError(400, 'reward_credit must be applied to a credit card');
   if (input.kind === 'transfer' && accounts[1] && !accounts[1].is_multicurrency && input.to_currency !== accounts[1].currency) {
     throw new HttpError(400, `Destination account currency must be ${accounts[1].currency}; enable multi-currency to receive ${input.to_currency}`);
   }
@@ -310,6 +315,8 @@ export async function createTransaction(env, user, rawInput, { receipts = [] } =
   const stmts = [txInsertStmt(env, user.id, id, input, now), ...itemStmts(env, user.id, id, input.items)];
   for (const r of receipts) stmts.push(receiptInsertStmt(env, r, id));
   stmts.push(...balanceStmts(env, user, input, accounts, 1, now));
+  stmts.push(...await estimatedRewardStmts(env, user, id, input, now));
+  stmts.push(...recognizedRewardStmts(env, user, id, input, recognizedRewards, now));
   try {
     await env.DB.batch(stmts);
   } catch (e) {
@@ -399,6 +406,7 @@ export async function updateTransaction(env, user, id, body) {
     loadAccount(env, user.id, existing.to_account_id),
     loadAccount(env, user.id, input.kind === 'transfer' ? input.to_account_id : null),
   ]);
+  if (input.kind === 'reward_credit' && newAcc?.type !== 'credit') throw new HttpError(400, 'reward_credit must be applied to a credit card');
   if (input.kind === 'transfer' && newToAcc && !newToAcc.is_multicurrency && input.to_currency !== newToAcc.currency) {
     throw new HttpError(400, `Destination account currency must be ${newToAcc.currency}; enable multi-currency to receive ${input.to_currency}`);
   }
@@ -428,6 +436,7 @@ export async function updateTransaction(env, user, id, body) {
     stmts.push(...itemStmts(env, user.id, id, input.items));
   }
   stmts.push(...balanceStmts(env, user, input, [newAcc, newToAcc], 1, nowIso()));
+  stmts.push(...await estimatedRewardStmts(env, user, id, input, nowIso()));
   await env.DB.batch(stmts);
   return getTransactionFull(env, user.id, id);
 }
@@ -443,6 +452,8 @@ export async function deleteTransaction(env, user, id) {
   const stmts = [];
   stmts.push(...balanceStmts(env, user, existing, [acc, toAcc], -1, nowIso()));
   stmts.push(
+    env.DB.prepare("DELETE FROM reward_events WHERE user_id = ? AND transaction_id = ? AND status = 'estimated'").bind(user.id, id),
+    env.DB.prepare("UPDATE reward_events SET transaction_id = NULL WHERE user_id = ? AND transaction_id = ? AND status = 'posted'").bind(user.id, id),
     env.DB.prepare('DELETE FROM transaction_items WHERE transaction_id = ? AND user_id = ?').bind(id, user.id),
     env.DB.prepare('DELETE FROM receipts WHERE transaction_id = ? AND user_id = ?').bind(id, user.id),
     env.DB.prepare('DELETE FROM transactions WHERE id = ? AND user_id = ?').bind(id, user.id)
@@ -484,7 +495,7 @@ function buildFilters(url, user) {
   if (p.get('account_id')) { where.push('(t.account_id = ? OR t.to_account_id = ?)'); args.push(p.get('account_id'), p.get('account_id')); }
   if (p.get('category_id')) { where.push('t.category_id = ?'); args.push(p.get('category_id')); }
   if (p.get('kind')) {
-    if (!KINDS.includes(p.get('kind'))) throw new HttpError(400, 'kind must be expense, income, or transfer');
+    if (!KINDS.includes(p.get('kind'))) throw new HttpError(400, 'kind must be expense, income, transfer, or reward_credit');
     where.push('t.kind = ?');
     args.push(p.get('kind'));
   }
@@ -497,10 +508,13 @@ function buildFilters(url, user) {
   return { where: where.join(' AND '), args };
 }
 
-const LIST_SELECT = `SELECT t.*, c.name AS category_name, c.icon AS category_icon, a.name AS account_name, ta.name AS to_account_name,
+const LIST_SELECT = `SELECT t.*, CASE WHEN c.id IS NULL THEN NULL ELSE COALESCE(g.name || ' / ', '') || COALESCE(pc.name || ' / ', '') || c.name END AS category_name,
+  c.icon AS category_icon, a.name AS account_name, ta.name AS to_account_name,
   (SELECT COUNT(*) FROM receipts r WHERE r.transaction_id = t.id AND r.user_id = t.user_id) AS receipt_count
   FROM transactions t
   LEFT JOIN categories c ON c.id = t.category_id AND c.user_id = t.user_id
+  LEFT JOIN categories pc ON pc.id = c.parent_id AND pc.user_id = c.user_id
+  LEFT JOIN category_groups g ON g.id = COALESCE(c.group_id, pc.group_id) AND g.user_id = c.user_id
   LEFT JOIN accounts a ON a.id = t.account_id AND a.user_id = t.user_id
   LEFT JOIN accounts ta ON ta.id = t.to_account_id AND ta.user_id = t.user_id`;
 
@@ -530,8 +544,10 @@ async function summary(env, url, user) {
        FROM transactions WHERE ${w} GROUP BY kind`
     ).bind(...a),
     env.DB.prepare(
-      `SELECT t.category_id, COALESCE(c.name, '未分类') AS name, c.icon, c.color, SUM(t.base_amount_cents) AS total_cents, COUNT(*) AS count
+       `SELECT t.category_id, COALESCE(g.name || ' / ', '') || COALESCE(pc.name || ' / ', '') || COALESCE(c.name, '未分类') AS name, c.icon, c.color, SUM(t.base_amount_cents) AS total_cents, COUNT(*) AS count
        FROM transactions t LEFT JOIN categories c ON c.id = t.category_id AND c.user_id = t.user_id
+       LEFT JOIN categories pc ON pc.id = c.parent_id AND pc.user_id = c.user_id
+       LEFT JOIN category_groups g ON g.id = COALESCE(c.group_id, pc.group_id) AND g.user_id = c.user_id
        WHERE t.user_id = ? AND t.occurred_at >= ? AND t.occurred_at < ? AND t.kind = 'expense' AND t.status = 'confirmed'
        GROUP BY t.category_id ORDER BY total_cents DESC`
     ).bind(...a),

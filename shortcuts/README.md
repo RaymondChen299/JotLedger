@@ -10,6 +10,8 @@
   - 日后下载新版 `.shortcut` 覆盖导入时，只要 `config.json` 已存在，不会覆盖你保存好的密钥。
   - 在主菜单选择 **⚙️ 更新连接配置** 可随时轮换密钥。
 - **暂存文件目录**：小票照片与文本/Apple Pay 负载在上传前会暂存到 `iCloud Drive/Shortcuts/JotLedger/tmp/`，网络波动失败时可随时找回。
+- **重新认证**：快捷指令只用 `Authorization: Bearer` API Token，不依赖网页 Cookie；若通知显示 `401 / Unauthorized`，在网页设置中吊销旧 Token、创建新 Token，再运行主快捷指令里的 `config` 更新。可选 Cloudflare Access Service Token 只经 HTTP 请求头发送，任何凭据都不会放进 URL。网页登录过期由网页通过原域名重新走 Access / Entra，不会自动重放尚未确认的写入请求。
+- **奖励与小费**：Apple Pay / 小票录入仍发送现金实际扣款金额；积分和里程由网页识别后单独记录，不会被当作消费金额。若提示补录小费，请打开网页账单录入金额，并确认它是否应加入当前总额；卡号匹配有歧义时也在网页选择账户。
 - **vCard Menu 视觉菜单**：脚本内建纯 Python 80×80 圆角渐变图标渲染器，为每个菜单项生成独立高清图标、主标题与灰色副标题。
 
 ## 发布方式（按需单次运行）
