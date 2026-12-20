@@ -944,31 +944,52 @@ def validate_shortcut(name: str, data: dict[str, Any]) -> None:
             raise ValueError(f"{name}: forbidden secret pattern detected: {pattern}")
 
 
-def sign_hubsign(name: str, xml_bytes: bytes) -> bytes:
+def sign_remote_server(name: str, xml_bytes: bytes, url: str, api_key: str = "") -> bytes:
+    """Sign via a compatible shortcut-signing-server or RoutineHub HubSign endpoint."""
     payload = json.dumps(
         {
             "shortcutName": name,
             "shortcut": xml_bytes.decode("utf-8"),
         }
     ).encode("utf-8")
-    req = urllib.request.Request(
-        HUBSIGN_URL,
-        data=payload,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Origin": HUBSIGN_ORIGIN,
-            "User-Agent": "JotLedger-Shortcut-Builder/1.0",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        signed = resp.read()
+    headers = {
+        "Content-Type": "application/json",
+        "Origin": HUBSIGN_ORIGIN,
+        "User-Agent": "JotLedger-Shortcut-Builder/1.0",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+        headers["X-API-Key"] = api_key
+
+    req = urllib.request.Request(url, data=payload, method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            signed = resp.read()
+            final_url = resp.geturl()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(
+            f"Remote signing server returned HTTP {e.code} ({url}). "
+            "Use --sign local on your iCloud-signed-in Mac or --sign none."
+        ) from e
+
     if not signed.startswith(b"AEA1"):
-        raise RuntimeError(f"HubSign returned unexpected header: {signed[:16]!r}")
+        snippet = signed[:80].decode("utf-8", errors="replace").replace("\n", " ").strip()
+        raise RuntimeError(
+            f"Remote signing server ({final_url}) did not return an Apple AEA1 container "
+            f"(got: {snippet!r}). Note: RoutineHub retired unauthenticated hubsign.routinehub.services "
+            "and now redirects (302) to routinehub.co; use --sign local on macOS or configure a valid "
+            "SIGNING_SERVER_URL / ROUTINEHUB_API_KEY."
+        )
     return signed
 
 
 def sign_local_macos(unsigned_path: Path, signed_path: Path) -> bytes:
+    # Ensure Apple binary1 plist format via plutil if available on macOS
+    subprocess.run(
+        ["plutil", "-convert", "binary1", str(unsigned_path)],
+        capture_output=True,
+        check=False,
+    )
     proc = subprocess.run(
         [
             "shortcuts",
@@ -992,14 +1013,44 @@ def sign_local_macos(unsigned_path: Path, signed_path: Path) -> bytes:
     return data
 
 
+def _write_mac_sign_helper(out_dir: Path, names: list[str]) -> None:
+    lines = [
+        "#!/usr/bin/env bash",
+        "# Run on your iCloud-signed-in Mac to Apple-sign the unsigned .shortcut files for iPhone import.",
+        "set -euo pipefail",
+        'DIR="$(cd "$(dirname "$0")" && pwd)"',
+        'mkdir -p "$DIR/signed"',
+    ]
+    for name in names:
+        lines.append(
+            f'shortcuts sign --mode anyone --input "$DIR/{name}.shortcut" --output "$DIR/signed/{name}.shortcut"'
+        )
+    lines.append('echo "Done! Signed shortcuts are in: $DIR/signed/"')
+    helper = out_dir / "sign_on_mac.sh"
+    helper.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    helper.chmod(0o755)
+
+
 def main() -> int:
+    import os
+
     parser = argparse.ArgumentParser(description="Build & sign JotLedger iOS 27 Shortcuts")
     parser.add_argument("--out", default="dist/shortcuts", help="Output directory")
     parser.add_argument(
         "--sign",
-        choices=("auto", "hubsign", "local", "none"),
+        choices=("none", "local", "remote"),
         default="none",
-        help="Signing mode: hubsign (CI), local (macOS iCloud), auto, or none (unsigned bplist)",
+        help="Signing mode: none (unsigned bplist + sign_on_mac.sh), local (macOS iCloud), or remote (custom/HubSign API)",
+    )
+    parser.add_argument(
+        "--signing-url",
+        default=os.environ.get("SIGNING_SERVER_URL", HUBSIGN_URL),
+        help="Remote signing server URL (for --sign remote)",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=os.environ.get("ROUTINEHUB_API_KEY", ""),
+        help="Optional API key for remote signing server",
     )
     args = parser.parse_args()
 
@@ -1021,11 +1072,11 @@ def main() -> int:
         if args.sign == "none":
             target_path.write_bytes(bplist_bytes)
             status = "unsigned (bplist00)"
-        elif args.sign == "hubsign":
-            signed = sign_hubsign(name, xml_bytes)
+        elif args.sign == "remote":
+            signed = sign_remote_server(name, xml_bytes, args.signing_url, args.api_key)
             target_path.write_bytes(signed)
-            status = "signed via HubSign (AEA1)"
-        elif args.sign == "local":
+            status = "signed via remote server (AEA1)"
+        else:  # local
             tmp_unsigned = out_dir / f".{name}.unsigned.shortcut"
             tmp_unsigned.write_bytes(bplist_bytes)
             try:
@@ -1033,23 +1084,13 @@ def main() -> int:
             finally:
                 tmp_unsigned.unlink(missing_ok=True)
             status = "signed via macOS shortcuts sign (AEA1)"
-        else:  # auto
-            tmp_unsigned = out_dir / f".{name}.unsigned.shortcut"
-            tmp_unsigned.write_bytes(bplist_bytes)
-            try:
-                sign_local_macos(tmp_unsigned, target_path)
-                status = "signed via macOS shortcuts sign (AEA1)"
-            except Exception as local_err:
-                print(f"[warn] local sign unavailable ({local_err}); falling back to HubSign...", file=sys.stderr)
-                signed = sign_hubsign(name, xml_bytes)
-                target_path.write_bytes(signed)
-                status = "signed via HubSign (AEA1)"
-            finally:
-                tmp_unsigned.unlink(missing_ok=True)
 
         digest = hashlib.sha256(target_path.read_bytes()).hexdigest()
         checksums.append(f"{digest}  {target_path.name}")
         print(f"[ok] {target_path.name} ({target_path.stat().st_size} bytes) — {status}")
+
+    if args.sign == "none":
+        _write_mac_sign_helper(out_dir, [name for name, _ in specs])
 
     (out_dir / "SHA256SUMS.txt").write_text("\n".join(checksums) + "\n", encoding="utf-8")
     return 0
