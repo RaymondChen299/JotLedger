@@ -9,8 +9,8 @@ AUTH_MODE=single
 SINGLE_USER_ID=owner
 SINGLE_USER_EMAIL=owner@example.com
 
-# --- Cloudflare Access (only when AUTH_MODE=access). Optional but RECOMMENDED:
-# set both to verify the Cf-Access-Jwt-Assertion JWT instead of trusting the plain email header.
+# --- Cloudflare Access (only when AUTH_MODE=access). Both values are required;
+# the Worker verifies the Cf-Access-Jwt-Assertion JWT and does not trust the email header alone.
 # ACCESS_TEAM_DOMAIN=your-team.cloudflareaccess.com
 # ACCESS_AUD=your-access-application-aud-tag
 

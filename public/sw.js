@@ -1,6 +1,6 @@
 // Service worker: cache the app shell only. /api/* is never cached (financial data stays fresh and private).
-const CACHE = 'jotledger-shell-v2';
-const SHELL = ['/', '/index.html', '/styles.css', '/app.js', '/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/icon-512.png'];
+const CACHE = 'jotledger-shell-v4';
+const SHELL = ['/', '/index.html', '/styles.css', '/xlsx-import.js', '/app.js', '/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

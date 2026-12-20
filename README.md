@@ -2,7 +2,7 @@
 
 > 面向中文用户、**iOS 优先**的个人 / 多用户记账应用。基于 **Cloudflare Workers + D1 + R2**，针对**加拿大**场景深度本地化：默认加元（CAD）、多币种、GST/PST/HST 与小费拆分、Apple Pay 自动记账、iOS 快捷指令、周期账单，并通过 **Gemini API** 支持文本 / 语音 / 小票图片 / PDF 智能录入。可选 **Microsoft Entra ID SSO** 多用户模式。
 
-[English](README_EN.md) · [开发约定 AGENTS.md](AGENTS.md) · [路线图 TODO.md](TODO.md)
+[English](README_EN.md) · [Phase 2.1 设计说明](docs/PHASE_2_1_PLAN.md)
 
 ## 核心特性
 
@@ -11,12 +11,16 @@
 | 整数分金额 | 所有金额以**整数最小单位（分）**存储，杜绝浮点误差 |
 | 加拿大税费 | 税前小计 / GST·PST·HST 税额 / 税种标签 / 小费 / 折扣 逐项记录，月度汇总税费与小费 |
 | 多币种 | 每笔记录币种 + 汇率 + 折算本位币金额；默认 CAD |
+| 多币种账户与转账 | 子币种余额、跨账户转账与换汇；转入和转出余额原子联动，转账不计入收入 / 支出汇总 |
+| 参考汇率 | Frankfurter v2 官方参考汇率按币种对缓存 24 小时；支持用户手动覆盖和收据票面结算金额 |
+| 账户管理 | 银行卡品牌 / 后四位匹配、低余额提醒、信用额度使用率、信用卡还款日与自动还款 |
+| 储蓄计息 | 支持每日 / 每月 / 每年计息、手动结息和每日 Cron 幂等入账 |
 | 智能录入 | 文本、语音（`MediaRecorder`）、小票图片 / PDF → Gemini 结构化 JSON 输出，自动匹配账户与分类 |
 | 规则兜底 | 未配置 `GEMINI_API_KEY` 或当日额度用尽时，使用确定性规则解析（金额 / 币种 / 商户 / 日期 / 税 / 小费），快捷指令永不中断 |
 | Apple Pay 自动记账 | iOS 快捷指令「钱包交易」自动化 → `POST /api/ingest` |
 | 幂等防重 | `idempotency_key` 保证重复触发不会重复入账 |
 | 周期记账 | 房租 / 话费 / 订阅，Cron 每日自动入账（幂等键 `recurring:<rule_id>:<run_date>`） |
-| 双认证形态 | 单人模式（零配置）或 Entra SSO 多用户；亦支持 Cloudflare Access |
+| 多用户鉴权 | Cloudflare Access 或 Entra SSO；快捷指令每用户独立 API Token |
 | iOS PWA | 可添加到主屏幕，独立窗口、底部导航、安全区适配、深浅色自适应 |
 | CSV 导出 | UTF-8 BOM，Excel 直接打开不乱码；已防范公式注入 |
 
@@ -43,17 +47,17 @@ flowchart LR
   W -. OIDC + PKCE .-> E["Microsoft Entra ID"]
 ```
 
-### 单人 vs 多用户（Entra SSO）
+### 单人 vs 多用户（Cloudflare Access / Entra SSO）
 
 所有业务表都带 `user_id`，两种模式共用同一套数据结构，隔离靠查询条件强制保证。
 
 | `AUTH_MODE` | 适用 | 身份来源 |
 | --- | --- | --- |
-| `single` | 自己用 | 固定 `SINGLE_USER_ID`（默认 `owner`），首次访问自动建用户并写入默认分类 / 账户。**无登录页，务必保密部署地址或前置 Cloudflare Access** |
-| `access` | Cloudflare Zero Trust | 读取 `Cf-Access-Authenticated-User-Email`。建议同时配置 `ACCESS_TEAM_DOMAIN` + `ACCESS_AUD` 以校验 `Cf-Access-Jwt-Assertion`；并关闭 `workers.dev` 直连 |
-| `entra` | 家人 / 团队多用户 | Microsoft Entra ID OIDC 授权码 + PKCE（`/api/auth/login` → `/api/auth/callback`），HMAC 签名 HttpOnly 会话 Cookie |
+| `single` | 本地开发或独立单人部署 | 固定 `SINGLE_USER_ID`（默认 `owner`），首次访问自动建用户并写入默认分类 / 账户。无登录页 |
+| `access` | 生产默认，多用户 | Cloudflare Access 为网页完成 SSO；Worker 必须验证 `Cf-Access-Jwt-Assertion` 的签名、Issuer 与 `ACCESS_AUD`，并以登录邮箱隔离用户。关闭 `workers.dev` 直连 |
+| `entra` | 家人 / 团队多用户 | Microsoft Entra ID OIDC 授权码 + PKCE（`/api/auth/login` → `/api/auth/callback`），验证 ID Token 签名与声明后使用 HMAC 签名 HttpOnly 会话 Cookie。网页打开时自动续接 SSO，登录回调保留当前页面 |
 
-三种模式下，**iOS 快捷指令**均使用每用户独立的 `Authorization: Bearer <api_token>`（设置页创建，数据库仅存 SHA-256 哈希，明文只显示一次，可随时吊销）。
+三种模式下，**iOS 快捷指令**均使用每用户独立的 `Authorization: Bearer <api_token>`（由该用户网页会话创建，数据库仅存 SHA-256 哈希，明文只显示一次，可随时吊销）。Token 直接映射到所属用户，不依赖浏览器 Cookie，也不替代 Cloudflare Access / Entra 的网页登录。
 
 Entra 应用注册：在 Entra 管理中心新建应用 → 平台选 **Web**，重定向 URI 填 `ENTRA_REDIRECT_URI`（如 `https://<你的域名>/api/auth/callback`）→ 创建客户端密码 → 将租户 ID / 客户端 ID / 密钥填入配置。
 
@@ -74,13 +78,14 @@ Entra 应用注册：在 Entra 管理中心新建应用 → 平台选 **Web**，
 src/worker.js            路由 / 认证守卫 / 静态资源 / scheduled() 定时任务
 src/auth.js              single·access·entra 认证、API Token
 src/ai.js                Gemini 多模态解析、每日额度、规则兜底
+src/fx.js                符号映射、汇率缓存和换汇
 src/storage.js           R2 与外部引用、GET /api/receipts/:id
 src/utils.js             响应助手、金额（toCents/fromCents）、哈希、默认分类播种
 src/routes/ingest.js     POST /api/ingest（JSON + multipart）
 src/routes/transactions.js  账单 CRUD / 汇总 / CSV
 src/routes/accounts.js   账户 / 分类 / 预算
 src/routes/recurring.js  周期规则 + processDueRecurringRules()
-migrations/0001_init.sql D1 表结构
+migrations/0001_init.sql 至 0003_accounts_fx_interest.sql  增量 D1 结构
 public/                  iOS PWA（index.html / app.js / styles.css / sw.js / manifest）
 ```
 
@@ -115,28 +120,44 @@ wrangler secret put ENTRA_CLIENT_SECRET       # entra 模式
 wrangler deploy
 ```
 
-`entra` 模式还需在 `wrangler.toml` 的 `[vars]` 中把 `AUTH_MODE` 改为 `"entra"` 并添加 `ENTRA_TENANT_ID`、`ENTRA_CLIENT_ID`、`ENTRA_REDIRECT_URI`。`wrangler.toml.example` 是脱敏模板，可复制使用。
+生产默认为 `access`，必须配置 `ACCESS_TEAM_DOMAIN` 与 `ACCESS_AUD`，并让 Cloudflare Access 保护自定义域名。`entra` 模式需将 `AUTH_MODE` 设为 `entra`，配置 `ENTRA_TENANT_ID`、`ENTRA_CLIENT_ID`、`ENTRA_REDIRECT_URI`，并设置 `ENTRA_CLIENT_SECRET` 与 `SESSION_SECRET`。本地开发复制 `.dev.vars.example` 后默认为 `single`。
+
+从已有 `single` 部署切换到 `access` / `entra` 会创建新的用户身份 ID，原 `owner` 账本不会自动改绑。先以旧身份导出数据库备份，再用新身份登录并导入；API Token 需在新身份下重新创建。当前项目生产环境沿用既有 Cloudflare Access 用户映射。
+
+GitHub Actions 部署优先读取项目仓库的 **Actions Variables**，缺少时再读取同名 Secrets；Cloudflare API Token、Entra Client Secret 与 Session Secret 只从 Secrets 读取。生产 workflow 拒绝 `AUTH_MODE=single`。
 
 ### 配置项
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `AUTH_MODE` | `single` | `single` / `entra` / `access` |
+| `AUTH_MODE` | `access` | `access` / `entra`；仅本地或明确的单人部署使用 `single` |
+| `ACCESS_TEAM_DOMAIN` / `ACCESS_AUD` | — | Access Worker JWT 校验必需配置；两者必须同时设置 |
+| `ENTRA_TENANT_ID` / `ENTRA_CLIENT_ID` / `ENTRA_REDIRECT_URI` | — | Entra SSO 配置；回调 URL 必须与 Entra 应用注册完全一致 |
 | `DEFAULT_CURRENCY` / `DEFAULT_TIMEZONE` | `CAD` / `America/Edmonton` | 新用户默认值 |
 | `DEFAULT_TAX_LABEL` | `GST 5%` | 有税额但未给税种时使用 |
 | `GEMINI_MODEL` | `gemini-3.8-flash` | 模型名 |
 | `AI_DAILY_MAX_REQUESTS` | `50` | 用户尚未自定义时的默认主模型额度（每个刷新周期）；超限按用户设置停止或切换备用模型，否则降级为规则解析并返回 `ai_notice` |
 | `SETTINGS_ENCRYPTION_KEY`（secret） | — | 加密用户个人 Gemini Key 的密钥（SHA-256 → AES-256-GCM）；缺省回退 `SESSION_SECRET`，都没有则以 `plain:` 存储。更换后已保存的个人 Key 需重新录入 |
 | `RECEIPT_STORAGE_MODE` | `r2` | `r2` / `external` |
-| `SINGLE_USER_ID` / `SINGLE_USER_EMAIL` | `owner` / 空 | 单人模式身份 |
+| `SINGLE_USER_ID` / `SINGLE_USER_EMAIL` | `owner` / 空 | 仅 `single` 模式使用 |
 
 ## AI 设置与备份（设置页）
 
 - **密钥轮换**：每个用户可保存自己的 Gemini API Key（AES-256-GCM 加密入库，只显示脱敏提示如 `AIza...x9Qf`），可轮换 / 清除 / 一键测试连通性（不消耗额度）；未设置则使用服务端 `GEMINI_API_KEY`。
 - **模型与额度**：主模型 / 备用模型（预设 + 自定义）、主额度与备用额度、超限后行为（`停止并提示超量` 或 `切换备用模型`）、刷新周期（每日 / 每周 / 每月 + 小时 + 周几或日期 + IANA 时区）。用量持久化在 D1 `ai_usage_periods`，重新部署不清零，并保留最近周期记录。
 - **数据库备份（不含密钥）**：`GET /api/export/database` → `jotledger-db-v1`；`POST /api/import/database` 按 `user_id` 隔离地 upsert（不删除已有数据）。小票图片在 R2，不含在备份内。
+- **Excel 账单导入**：设置页可导入 `.xlsx`，支持「收支账单」（日期、时间、类型、金额、一级 / 二级分类、标签、账户、备注）和「内部转账」（转出 / 转入账户）工作表。文件在浏览器本地解析，确认后仅发送标准化账单；导入预览可补账户 / 分类映射、缺失币种和跨币种转入金额，并查询参考汇率。同一份文件重试时会用稳定幂等键跳过已导入行；账本名、分摊明细和单笔预算排除标记会在预览中提示无法原样保留。
 - **个人保险库**：`POST /api/export/personal-vault`（`{passphrase?, include_ledger?}`）含个人资料、AI 设置与解密后的 Key、Token 元数据；设置密码时为 PBKDF2-SHA256（310k）+ AES-256-GCM 加密，留空则明文。`POST /api/import/personal-vault` 恢复（Key 重新加密入库，密码错误返回 400）。
-- 以上接口与 `/api/settings/ai[/test]` 一律拒绝 Bearer API Token（403），只允许浏览器会话 / Access。
+- 数据库备份同步包含多币种余额与符号 / 手动汇率设置；跨用户 R2 小票指针和冲突的幂等交易会在导入响应中计为跳过项。
+- 上述设置、备份接口拒绝 Bearer API Token（403），只允许浏览器会话 / Access；只读 `/api/fx/rates` 可供 Token 查询。
+
+## 账户、多币种与汇率
+
+- **账户**：编辑账户可设置卡品牌、后四位、信用额度、还款日、低余额提醒、多币种余额、自动还款来源和储蓄年化利率。账户页支持余额校准、转账 / 换汇、立即还款与立即结息。
+- **转账**：`POST /api/transactions` 使用 `kind: "transfer"`、`account_id`、`to_account_id`、`amount`、`currency`；可附 `to_amount` 与 `to_currency` 记录跨币种实际到账金额。转入与转出在同一数据库批次更新；转账会从月度收入 / 支出中排除。
+- **自动还款 / 计息**：每日 Cron 使用稳定幂等键 `autopay:<card_id>:<YYYY-MM>` 和 `interest:<account_id>:<YYYY-MM>`。所有账户仍遵循统一符号：正数表示净资产，信用卡欠款为负数。
+- **默认币种**：已有交易后不能修改默认币种，因为历史 `base_amount_cents` 以原本位币计算。新用户首次记账前可在设置页更改。
+- **汇率**：`GET /api/settings/currency`、`PUT /api/settings/currency` 管理符号映射、手动汇率与自动汇率开关；`GET /api/fx/rates?base=CAD&symbols=USD,EUR` 查询参考汇率，`POST /api/fx/refresh` 手动刷新。参考价可能与发卡行实际结算价不同；录入优先级为显式汇率、票面结算金额 / 汇率、缓存参考汇率，最后才按 1.0 暂存并提示。
 
 ## iOS 快捷指令
 
@@ -177,7 +198,7 @@ wrangler deploy
 
 ## API 速览
 
-`/api/transactions`（`month|from|to|account_id|category_id|kind|q|limit|offset`）· `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`。
+`/api/transactions`（含 transfer）· `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/repay` · `/api/accounts/:id/post-interest` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet`（浏览器 Excel 导入批次）· `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`。
 
 ## 隐私与安全
 
@@ -185,4 +206,4 @@ wrangler deploy
 - 前端全部使用 DOM API 渲染用户数据（无 `innerHTML`），并带严格 CSP（`public/_headers`）。
 - 跨站写请求会校验 `Origin`；Service Worker 不缓存 `/api/*`。
 - 小票 / 语音内容发送给 Gemini 进行识别，请据此评估隐私；不需要时不配置 `GEMINI_API_KEY` 即可完全离线规则解析。
-- 汇率：Phase 1 不自动获取，非默认币种请填写汇率，否则按 1.0 记录并给出提示（实时汇率见 TODO）。
+- 汇率服务返回公开参考价并缓存 24 小时；手动汇率和收据实际结算金额可覆盖参考价。无法取得汇率时仍允许记账，但会按 1.0 保存并提示核对。

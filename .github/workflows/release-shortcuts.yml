@@ -10,7 +10,7 @@ on:
         default: ""
         type: string
       sign_mode:
-        description: "none = unsigned verified bplist + sign_on_mac.sh (reliable); remote = custom SIGNING_SERVER_URL / ROUTINEHUB_API_KEY"
+        description: "none = unsigned verified bplist + sign_on_mac.sh (reliable); remote = custom SIGNING_SERVER_URL and optional ROUTINEHUB_API_KEY"
         required: true
         default: "none"
         type: choice

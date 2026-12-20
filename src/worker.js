@@ -4,7 +4,7 @@ import { authenticate, authMode, checkOrigin, handleAuthRoutes, handleTokenRoute
 import { handleReceiptRoutes } from './storage.js';
 import { handleIngestRoutes } from './routes/ingest.js';
 import { handleTransactionRoutes } from './routes/transactions.js';
-import { handleAccountRoutes } from './routes/accounts.js';
+import { handleAccountRoutes, processDueCreditAutopay, processDueSavingsInterest } from './routes/accounts.js';
 import { handleSettingsRoutes } from './routes/settings.js';
 import { handleRecurringRoutes, processDueRecurringRules } from './routes/recurring.js';
 
@@ -52,13 +52,20 @@ export default {
     }
   },
 
-  // Cron Trigger (0 6 * * *): post due recurring bills.
+  // Cron Trigger: recurring bills, card autopay, and scheduled interest.
   async scheduled(event, env, ectx) {
     ectx.waitUntil(
-      processDueRecurringRules(env).then(
-        (stats) => console.log(JSON.stringify({ level: 'info', msg: 'recurring processed', cron: event.cron, ...stats })),
-        (e) => console.log(JSON.stringify({ level: 'error', msg: 'recurring failed', err: String(e && e.message) }))
-      )
+      Promise.allSettled([
+        processDueRecurringRules(env),
+        processDueCreditAutopay(env),
+        processDueSavingsInterest(env),
+      ]).then((results) => {
+        const names = ['recurring', 'autopay', 'interest'];
+        results.forEach((result, i) => {
+          if (result.status === 'fulfilled') console.log(JSON.stringify({ level: 'info', msg: `${names[i]} processed`, cron: event.cron, ...result.value }));
+          else console.log(JSON.stringify({ level: 'error', msg: `${names[i]} failed`, err: String(result.reason && result.reason.message) }));
+        });
+      })
     );
   },
 };

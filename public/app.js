@@ -57,7 +57,8 @@ async function api(path, { method = 'GET', body, form } = {}) {
   let data = null;
   try { data = await res.json(); } catch { /* non-JSON */ }
   if (res.status === 401) {
-    showLogin(data);
+    if (data && data.auth_mode === 'entra' && data.login_url) startEntraLogin(data.login_url);
+    else showLogin(data);
     throw new ApiError('未登录', 401, data);
   }
   if (!res.ok) throw new ApiError((data && data.error) || res.statusText, res.status, data);
@@ -95,6 +96,13 @@ function showLogin(data) {
     data && data.login_url
       ? h('a', { class: 'btn', href: url, text: '使用 Microsoft 账号登录' })
       : h('p', { class: 'muted', text: '需要通过 Cloudflare Access 登录，或检查 API Token / 认证配置。' })));
+}
+
+function startEntraLogin(loginUrl) {
+  const target = new URL(loginUrl, location.origin);
+  if (target.origin !== location.origin) return showLogin(null);
+  target.searchParams.set('return_to', `${location.pathname}${location.search}${location.hash}`);
+  location.replace(target.toString());
 }
 
 // ---------- drawer ----------
@@ -249,15 +257,15 @@ function txList(list) {
   return box;
 }
 function txRow(t) {
-  const sign = t.kind === 'income' ? '+' : '-';
+  const sign = t.kind === 'income' ? '+' : t.kind === 'transfer' ? '↔' : '-';
   return h('div', { class: 'item', onclick: () => openTxDrawer(t.id) },
-    h('div', { class: 'ico', text: t.category_icon || (t.kind === 'income' ? '💰' : '🧾') }),
+    h('div', { class: 'ico', text: t.kind === 'transfer' ? '🔁' : t.category_icon || (t.kind === 'income' ? '💰' : '🧾') }),
     h('div', { class: 'grow' },
       h('div', { class: 'ellipsis' }, t.merchant,
         t.status === 'pending' ? h('span', { class: 'badge', text: '待确认' }) : null,
         t.receipt_count ? h('span', { class: 'badge gray', text: '📎' }) : null),
-      h('div', { class: 'small muted ellipsis', text: [t.occurred_at.slice(5, 16).replace('T', ' '), t.category_name, t.account_name].filter(Boolean).join(' · ') })),
-    h('div', { class: `amt ${t.kind === 'income' ? 'income' : 'expense'}`, text: `${sign}${money(t.amount_cents, t.currency)}` }));
+      h('div', { class: 'small muted ellipsis', text: [t.occurred_at.slice(5, 16).replace('T', ' '), t.kind === 'transfer' ? `${t.account_name || '账户'} → ${t.to_account_name || '账户'}` : t.category_name, t.kind === 'transfer' && t.to_amount_cents ? `${money(t.to_amount_cents, t.to_currency)}` : null].filter(Boolean).join(' · ') })),
+    h('div', { class: `amt ${t.kind === 'income' ? 'income' : t.kind === 'transfer' ? '' : 'expense'}`, text: `${sign}${money(t.amount_cents, t.currency)}` }));
 }
 
 // ---------- 记一笔 ----------
@@ -527,9 +535,17 @@ async function openTxDrawer(id) {
     const F = {};
     const mk = (n, el) => { F[n] = el; return el; };
     const items = itemsEditor(t.items);
+    const kind = mk('kind', sel([['expense', '支出'], ['income', '收入'], ['transfer', '转账 / 换汇']], t.kind));
+    const transferFields = h('div', { class: 'grid3' },
+      field('转入账户', mk('to_account_id', sel(accountOptions(false), t.to_account_id))),
+      field('转入金额', mk('to_amount', h('input', { inputmode: 'decimal', value: cents2input(t.to_amount_cents) }))),
+      field('转入币种', mk('to_currency', h('input', { value: t.to_currency || t.currency, maxlength: 3, autocapitalize: 'characters' }))));
+    const syncTransfer = () => { transferFields.classList.toggle('hidden', kind.value !== 'transfer'); };
+    kind.addEventListener('change', syncTransfer);
+    syncTransfer();
     const wrap = h('div', {},
       h('div', { class: 'grid2' },
-        field('类型', mk('kind', sel([['expense', '支出'], ['income', '收入']], t.kind))),
+        field('类型', kind),
         field('状态', mk('status', sel([['confirmed', '已确认'], ['pending', '待确认']], t.status)))),
       field('商户', mk('merchant', h('input', { value: t.merchant, maxlength: 120 }))),
       h('div', { class: 'grid3' },
@@ -546,6 +562,7 @@ async function openTxDrawer(id) {
       h('div', { class: 'grid2' },
         field('账户', mk('account_id', sel(accountOptions(), t.account_id))),
         field('分类', mk('category_id', sel(categoryOptions(t.kind), t.category_id)))),
+      transferFields,
       field('日期时间', mk('occurred_at', h('input', { type: 'datetime-local', value: toLocalInput(t.occurred_at) }))),
       field('支付方式', mk('payment_method', h('input', { value: t.payment_method || '' }))),
       field('标签', mk('tags', h('input', { value: (t.tags || []).join(' ') }))),
@@ -569,6 +586,11 @@ async function openTxDrawer(id) {
           };
           for (const n of ['amount', 'subtotal', 'tax', 'tip', 'discount']) body[n] = g(n) === '' ? null : g(n);
           if (g('exchange_rate')) body.exchange_rate = g('exchange_rate');
+          if (g('kind') === 'transfer') {
+            body.to_account_id = g('to_account_id');
+            body.to_currency = g('to_currency').toUpperCase();
+            if (g('to_amount')) body.to_amount = g('to_amount');
+          }
           await api(`/api/transactions/${id}`, { method: 'PUT', body });
           closeDrawer(); toast('已保存'); render();
         }) })));
@@ -610,14 +632,24 @@ async function viewAccounts(view) {
   // accounts
   const accBox = h('div', { class: 'list' });
   for (const a of S.accounts) {
+    const info = [a.institution, a.card_brand, a.last4 ? `尾号 ${a.last4}` : null, a.currency,
+      a.type === 'credit' && a.payment_due_day ? `还款日 ${a.payment_due_day}` : a.type === 'credit' && a.billing_day ? `账单日 ${a.billing_day}` : null]
+      .filter(Boolean).join(' · ');
+    const subbalances = (a.balances || []).filter((b) => b.currency !== a.currency).map((b) => money(b.balance_cents, b.currency)).join(' · ');
     accBox.append(h('div', { class: 'item', onclick: () => openAccountDrawer(a) },
       h('div', { class: 'ico', text: a.type === 'credit' ? '💳' : a.type === 'cash' ? '💵' : '🏦' }),
       h('div', { class: 'grow' },
         h('div', { class: 'ellipsis' }, a.name, a.is_default ? h('span', { class: 'badge gray', text: '默认' }) : null),
-        h('div', { class: 'small muted', text: [a.institution, a.last4 ? `尾号 ${a.last4}` : null, a.currency, a.type === 'credit' && a.billing_day ? `账单日 ${a.billing_day}` : null].filter(Boolean).join(' · ') })),
+        h('div', { class: 'small muted', text: info }),
+        a.type === 'credit' ? h('div', { class: 'small muted', text: `已用 ${money(a.debt_cents, a.currency)} · 可用 ${a.available_credit_cents == null ? '—' : money(a.available_credit_cents, a.currency)}${a.utilization_pct == null ? '' : ` · 使用率 ${a.utilization_pct}%`}` })
+          : a.low_balance_alert ? h('div', { class: 'small', style: 'color:var(--warn)', text: '余额低于提醒值' }) : null,
+        subbalances ? h('div', { class: 'small muted', text: subbalances }) : null),
       h('div', { class: 'amt', text: money(a.balance_cents, a.currency) })));
   }
-  view.append(sectionHead('银行卡 / 账户', '＋ 添加', () => openAccountDrawer(null)), accBox);
+  view.append(h('div', { class: 'daylabel' }, h('span', { text: '银行卡 / 账户' }),
+    h('div', { class: 'btnrow' },
+      h('button', { class: 'btn secondary small', text: '转账 / 换汇', onclick: () => openTransferDrawer() }),
+      h('button', { class: 'btn small', text: '＋ 添加', onclick: () => openAccountDrawer(null) }))), accBox);
 
   // categories
   const chips = h('div', { class: 'chips' });
@@ -656,6 +688,60 @@ function sectionHead(title, btnText, onclick) {
   return h('div', { class: 'daylabel' }, h('span', { text: title }), h('a', { href: '#', text: btnText, onclick: (e) => { e.preventDefault(); onclick(); } }));
 }
 
+function openTransferDrawer(preset = {}) {
+  const eligibleSourceAccounts = preset.to_account_id ? S.accounts.filter((a) => a.id !== preset.to_account_id && a.type !== 'credit') : S.accounts;
+  if ((!preset.to_account_id && S.accounts.length < 2) || (preset.to_account_id && !eligibleSourceAccounts.length)) { toast('请先添加可用的来源账户'); return; }
+  const source = sel(eligibleSourceAccounts.map((a) => [a.id, a.name + (a.last4 ? ` ·${a.last4}` : '')]), preset.account_id || '');
+  const target = sel(accountOptions(false), preset.to_account_id || '');
+  const amount = h('input', { inputmode: 'decimal', placeholder: '0.00' });
+  const toAmount = h('input', { inputmode: 'decimal', placeholder: '留空时自动按汇率计算' });
+  const currency = h('input', { value: S.accounts.find((x) => x.id === preset.account_id)?.currency || curCode(), maxlength: 3, autocapitalize: 'characters' });
+  const toCurrency = h('input', { value: S.accounts.find((x) => x.id === preset.to_account_id)?.currency || curCode(), maxlength: 3, autocapitalize: 'characters' });
+  const merchant = h('input', { value: preset.merchant || '账户转账', maxlength: 120 });
+  const w = h('div', {},
+    field('转出账户', source), field('转入账户', target),
+    h('div', { class: 'grid2' }, field('转出币种', currency), field('转出金额', amount)),
+    h('div', { class: 'grid2' }, field('转入币种', toCurrency), field('转入金额（换汇时可留空）', toAmount)),
+    field('说明', merchant),
+    h('p', { class: 'small muted', text: '两边余额会在同一账务操作中同步调整。跨币种转账可输入实际到账金额，否则使用缓存汇率。' }),
+    h('button', { class: 'btn block', text: '保存转账', onclick: () => guard(async () => {
+      if (!source.value || !target.value) throw new Error('请选择转出和转入账户');
+      if (source.value === target.value && currency.value.toUpperCase() === toCurrency.value.toUpperCase()) throw new Error('同账户转账需使用不同币种');
+      if (!amount.value.trim()) throw new Error('请填写转出金额');
+      const body = { kind: 'transfer', merchant: merchant.value.trim() || '账户转账', account_id: source.value,
+        to_account_id: target.value, amount: amount.value.trim(), currency: currency.value.trim().toUpperCase(),
+        to_currency: toCurrency.value.trim().toUpperCase(), source: 'manual', idempotency_key: crypto.randomUUID() };
+      if (toAmount.value.trim()) body.to_amount = toAmount.value.trim();
+      await api('/api/transactions', { method: 'POST', body });
+      closeDrawer(); toast('转账已保存'); render();
+    }) }));
+  source.addEventListener('change', () => { const a = S.accounts.find((x) => x.id === source.value); if (a) currency.value = a.currency; });
+  target.addEventListener('change', () => { const a = S.accounts.find((x) => x.id === target.value); if (a) toCurrency.value = a.currency; });
+  openDrawer('转账 / 换汇', w);
+}
+
+function openBalancesDrawer(a) {
+  guard(async () => {
+    const data = await api(`/api/accounts/${a.id}/balances`);
+    const rows = h('div', {});
+    const addRow = (currency = '', amount = '') => rows.append(h('div', { class: 'grid2' },
+      field('币种', h('input', { value: currency, maxlength: 3, autocapitalize: 'characters', 'data-currency': '' })),
+      field('余额', h('input', { inputmode: 'decimal', value: amount, 'data-balance': '' }))));
+    for (const b of data.balances) addRow(b.currency, cents2input(b.balance_cents));
+    addRow();
+    const save = h('button', { class: 'btn block', text: '保存余额', onclick: () => guard(async () => {
+      const inputs = [...rows.querySelectorAll('[data-currency]')];
+      const amounts = [...rows.querySelectorAll('[data-balance]')];
+      const balances = inputs.map((input, i) => ({ currency: input.value.trim().toUpperCase(), balance: amounts[i].value.trim() }))
+        .filter((b) => b.currency && b.balance !== '');
+      await api(`/api/accounts/${a.id}/balances`, { method: 'PUT', body: { balances } });
+      closeDrawer(); toast('余额已校准'); render();
+    }) });
+    openDrawer(`校准 ${a.name} 的币种余额`, h('div', {}, rows,
+      h('p', { class: 'small muted', text: '主币种余额会同步到账户总览。留空的币种行会被忽略。' }), save));
+  });
+}
+
 function openAccountDrawer(a) {
   const F = {};
   const mk = (n, el) => { F[n] = el; return el; };
@@ -666,12 +752,36 @@ function openAccountDrawer(a) {
       field('币种', mk('currency', h('input', { value: a ? a.currency : curCode(), maxlength: 3, autocapitalize: 'characters' })))),
     h('div', { class: 'grid2' },
       field('银行 / 机构', mk('institution', h('input', { value: a ? a.institution || '' : '' }))),
+      field('卡品牌', mk('card_brand', h('input', { value: a ? a.card_brand || '' : '', placeholder: 'Visa / Mastercard / Amex' }))),
       field('卡号后四位', mk('last4', h('input', { value: a ? a.last4 || '' : '', inputmode: 'numeric', maxlength: 4 })))),
     h('div', { class: 'grid2' },
       field('信用额度', mk('credit_limit', h('input', { inputmode: 'decimal', value: a ? cents2input(a.credit_limit_cents) : '' }))),
-      field('账单日 (1-31)', mk('billing_day', h('input', { inputmode: 'numeric', value: a && a.billing_day ? a.billing_day : '' })))),
+      field('账单日 (1-31)', mk('billing_day', h('input', { inputmode: 'numeric', value: a && a.billing_day ? a.billing_day : '' }))),
+      field('还款日 (1-31)', mk('payment_due_day', h('input', { inputmode: 'numeric', value: a && a.payment_due_day ? a.payment_due_day : '' })))),
     field('当前余额（信用卡欠款为负数）', mk('balance', h('input', { inputmode: 'decimal', value: a ? cents2input(a.balance_cents) : '0.00' }))),
+    h('label', { class: 'row field' }, mk('is_multicurrency', h('input', { type: 'checkbox', checked: a && a.is_multicurrency })), h('span', { text: '启用多币种余额' })),
+    field('低余额提醒', mk('low_balance_alert', h('input', { inputmode: 'decimal', value: a ? cents2input(a.low_balance_alert_cents) : '', placeholder: '留空关闭提醒' }))),
+    h('h3', { class: 'small', text: '信用卡自动还款' }),
+    h('label', { class: 'row field' }, mk('autopay_enabled', h('input', { type: 'checkbox', checked: a && a.autopay_enabled })), h('span', { text: '启用到期自动还款' })),
+    field('还款来源账户', mk('autopay_source_account_id', sel(accountOptions(), a ? a.autopay_source_account_id : ''))),
+    field('还款方式', mk('autopay_mode', sel([['full', '全额还款'], ['fixed', '固定金额']], a ? a.autopay_mode : 'full'))),
+    field('固定还款金额', mk('autopay_fixed', h('input', { inputmode: 'decimal', value: a ? cents2input(a.autopay_fixed_cents) : '' }))),
+    h('h3', { class: 'small', text: '储蓄账户计息' }),
+    h('label', { class: 'row field' }, mk('interest_enabled', h('input', { type: 'checkbox', checked: a && a.interest_enabled })), h('span', { text: '启用自动计息' })),
+    h('div', { class: 'grid3' },
+      field('年化利率 (%)', mk('annual_interest_rate', h('input', { inputmode: 'decimal', value: a ? a.annual_interest_rate ?? '' : '' }))),
+      field('计息方式', mk('interest_compounding', sel([['daily', '每日复利'], ['monthly', '按月'], ['yearly', '按年']], a ? a.interest_compounding : 'monthly'))),
+      field('付息日 (1-31)', mk('interest_payout_day', h('input', { inputmode: 'numeric', value: a ? a.interest_payout_day ?? '' : '' })))),
     h('label', { class: 'row field' }, mk('is_default', h('input', { type: 'checkbox', checked: a && a.is_default })), h('span', { text: '设为默认账户' })),
+    a && a.is_multicurrency ? h('button', { class: 'btn secondary block', text: '校准各币种余额', onclick: () => openBalancesDrawer(a) }) : null,
+    a && a.type === 'credit' ? h('button', { class: 'btn secondary block', text: '立即还款', onclick: () => guard(async () => {
+      if (!a.autopay_source_account_id) { closeDrawer(); openTransferDrawer({ to_account_id: a.id, merchant: `偿还 ${a.name}` }); return; }
+      if (!confirm(`从已绑定账户偿还 ${money(a.debt_cents, a.currency)}？`)) return;
+      await api(`/api/accounts/${a.id}/repay`, { method: 'POST', body: {} }); closeDrawer(); toast('还款已记录'); render();
+    }) }) : null,
+    a && a.type !== 'credit' && a.interest_enabled ? h('button', { class: 'btn secondary block', text: '立即结息', onclick: () => guard(async () => {
+      await api(`/api/accounts/${a.id}/post-interest`, { method: 'POST', body: {} }); closeDrawer(); toast('利息已记录'); render();
+    }) }) : null,
     h('div', { class: 'btnrow' },
       a ? h('button', { class: 'btn danger', text: '删除', onclick: () => guard(async () => {
         if (!confirm('删除账户？已有账单的账户将被归档而非删除。')) return;
@@ -683,7 +793,12 @@ function openAccountDrawer(a) {
         const body = {
           name: g('name'), type: g('type'), currency: g('currency').toUpperCase(), institution: g('institution'), last4: g('last4'),
           credit_limit: g('credit_limit') || null, billing_day: g('billing_day') || null, balance: g('balance') || '0',
-          is_default: F.is_default.checked,
+          card_brand: g('card_brand'), payment_due_day: g('payment_due_day') || null, is_default: F.is_default.checked,
+          is_multicurrency: F.is_multicurrency.checked, low_balance_alert: g('low_balance_alert') || null,
+          autopay_enabled: F.autopay_enabled.checked, autopay_source_account_id: g('autopay_source_account_id') || null,
+          autopay_mode: g('autopay_mode'), autopay_fixed: g('autopay_fixed') || null,
+          interest_enabled: F.interest_enabled.checked, annual_interest_rate: g('annual_interest_rate') || null,
+          interest_compounding: g('interest_compounding'), interest_payout_day: g('interest_payout_day') || null,
         };
         await api(a ? `/api/accounts/${a.id}` : '/api/accounts', { method: a ? 'PUT' : 'POST', body });
         closeDrawer(); toast('已保存'); render();
@@ -788,13 +903,15 @@ async function viewSettings(view) {
     row('默认币种 / 时区', `${u.default_currency} · ${u.timezone}`),
     me.auth_mode === 'entra'
       ? h('div', { class: 'btnrow' }, h('button', { class: 'btn secondary', text: '退出登录', onclick: async () => {
-        await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }); location.reload();
+        await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+        showLogin({ auth_mode: 'entra', login_url: '/api/auth/login' });
       } }))
       : null,
     me.auth_mode === 'single'
       ? h('div', { class: 'notice', text: '单人模式没有登录页：请确保部署地址保密，或在前面加 Cloudflare Access / 改用 Entra 模式。' })
       : null));
 
+  await currencySettingsCard(view);
   await aiSettingsCards(view);
 
   const tokBox = h('div', { class: 'card' }, h('h2', { text: 'iOS 快捷指令 API Token' }),
@@ -822,6 +939,49 @@ async function viewSettings(view) {
   }) }), reveal);
   view.append(tokBox);
   view.append(h('p', { class: 'small muted', text: '记个账 JotLedger · 金额以整数分存储 · 数据仅属于你自己' }));
+}
+
+async function currencySettingsCard(view) {
+  const { settings } = await api('/api/settings/currency');
+  const base = h('input', { value: settings.default_currency, maxlength: 3, autocapitalize: 'characters' });
+  const symbols = h('textarea', { rows: 6, spellcheck: 'false', value: Object.entries(settings.symbol_map).map(([k, v]) => `${k}=${v || settings.default_currency}`).join('\n') });
+  const manual = h('textarea', { rows: 4, spellcheck: 'false', value: Object.entries(settings.manual_rates).map(([k, v]) => `${k}=${v}`).join('\n') });
+  const auto = h('input', { type: 'checkbox', checked: settings.auto_fx_enabled });
+  const out = h('div', {});
+  view.append(h('div', { class: 'card' }, h('h2', { text: '默认币种与汇率' }),
+    field('默认 / 汇总币种', base),
+    h('p', { class: 'small muted', text: '已有交易后默认币种会锁定，避免改写历史折算金额的含义。符号每行填写“符号=ISO币种”，较长符号优先匹配。' }),
+    field('货币符号映射', symbols),
+    field('手动汇率（FROM:TO=汇率）', manual),
+    h('label', { class: 'row field' }, auto, h('span', { text: '允许自动获取参考汇率' })),
+    h('p', { class: 'small muted', text: '自动汇率采用 Frankfurter v2 官方参考汇率，最长缓存 24 小时；不等同于银行卡实际结算价。手动汇率和收据结算金额优先。' }),
+    h('div', { class: 'btnrow' },
+      h('button', { class: 'btn', text: '保存币种设置', onclick: () => guard(async () => {
+        const parseLines = (value, label) => {
+          const result = {};
+          for (const line of value.split(/\r?\n/)) {
+            const idx = line.indexOf('=');
+            if (idx <= 0) continue;
+            const key = line.slice(0, idx).trim();
+            const val = line.slice(idx + 1).trim();
+            if (!key || !val) continue;
+            result[key] = label === 'manual' ? Number(val) : val.toUpperCase();
+          }
+          return result;
+        };
+        const symbolMap = parseLines(symbols.value, 'symbol');
+        const manualRates = parseLines(manual.value, 'manual');
+        await api('/api/settings/currency', { method: 'PUT', body: {
+          default_currency: base.value.trim().toUpperCase(), symbol_map: symbolMap,
+          manual_rates: manualRates, auto_fx_enabled: auto.checked,
+        } });
+        if (S.me?.user) S.me.user.default_currency = base.value.trim().toUpperCase();
+        toast('币种设置已保存'); render();
+      }) }),
+      h('button', { class: 'btn secondary', text: '刷新参考汇率', onclick: () => guard(async () => {
+        const r = await api('/api/fx/refresh', { method: 'POST', body: { base: base.value.trim().toUpperCase() } });
+        clear(out); out.append(h('div', { class: 'notice ok', text: `已更新 ${r.count} 个币种，汇率日期 ${r.rate_date || '未知'}` }));
+      }) })), out));
 }
 // ---------- AI 设置 / 备份 ----------
 const PRESET_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-4-hydrogen'];
@@ -868,6 +1028,374 @@ function pickJsonFile(onload) {
   }));
   document.body.append(input);
   input.click();
+}
+
+function headerIndex(headers, candidates) {
+  const normalized = headers.map((v) => String(v || '').trim().toLowerCase());
+  const ix = normalized.findIndex((v) => candidates.includes(v));
+  return ix < 0 ? null : ix;
+}
+
+function cellAt(row, index) { return index === null ? '' : row[index] ?? ''; }
+function cellText(value) { return value === null || value === undefined ? '' : String(value).trim(); }
+
+function importDate(value) {
+  const text = cellText(value);
+  let m = /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})(?:日)?(?:T\d{2}:\d{2}:\d{2})?$/.exec(text);
+  if (m) return `${m[1]}-${String(m[2]).padStart(2, '0')}-${String(m[3]).padStart(2, '0')}`;
+  m = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/.exec(text);
+  if (m) return `${m[3]}-${String(m[1]).padStart(2, '0')}-${String(m[2]).padStart(2, '0')}`;
+  return '';
+}
+
+function importTime(value) {
+  const text = cellText(value);
+  if (text.includes('T')) return importTime(text.slice(text.indexOf('T') + 1));
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return '12:00:00';
+  const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(text);
+  return m ? `${String(m[1]).padStart(2, '0')}:${m[2]}:${m[3] || '00'}` : '12:00:00';
+}
+
+function importAmount(value) {
+  if (typeof value === 'number') return value;
+  const text = cellText(value).replace(/[,$¥￥€£\s]/g, '').replace(/，/g, ',').replace(/,/g, '');
+  return text ? Number(text) : NaN;
+}
+
+function parseLedgerWorkbook(sheets) {
+  const output = [];
+  const warnings = { split: 0, excluded: 0, budgetFlag: 0, missingTime: 0, books: new Set() };
+  const kindOf = (value, transferSheet) => {
+    const k = cellText(value).toLowerCase();
+    if (transferSheet || ['转账', '内部转账', 'transfer'].includes(k)) return 'transfer';
+    if (['支出', 'expense', 'expenditure'].includes(k)) return 'expense';
+    if (['收入', 'income', 'deposit'].includes(k)) return 'income';
+    return '';
+  };
+  for (let sheetNo = 0; sheetNo < sheets.length; sheetNo++) {
+    const sheet = sheets[sheetNo];
+    const headerAt = sheet.rows.findIndex((row) => {
+      const values = row.map((v) => cellText(v));
+      return values.includes('日期') && values.includes('金额') && values.includes('类型');
+    });
+    if (headerAt < 0) continue;
+    const headers = sheet.rows[headerAt].map((v) => cellText(v));
+    const ix = {
+      date: headerIndex(headers, ['日期', 'date', 'occurred_at']),
+      time: headerIndex(headers, ['时间', 'time']),
+      kind: headerIndex(headers, ['类型', 'kind', 'type']),
+      amount: headerIndex(headers, ['金额', 'amount']),
+      account: headerIndex(headers, ['账户', 'account']),
+      from: headerIndex(headers, ['转出账户', 'from_account', 'source account']),
+      to: headerIndex(headers, ['转入账户', 'to_account', 'destination account']),
+      firstCategory: headerIndex(headers, ['一级分类', '大类', 'category']),
+      secondCategory: headerIndex(headers, ['二级分类', '小类', 'subcategory']),
+      tags: headerIndex(headers, ['标签', 'tags']),
+      notes: headerIndex(headers, ['备注', '说明', 'description', 'note']),
+      inSummary: headerIndex(headers, ['计入收支', '计入统计']),
+      inBudget: headerIndex(headers, ['计入预算']),
+      book: headerIndex(headers, ['所属账本', '账本']),
+      split: headerIndex(headers, ['分摊明细', '拆分明细']),
+    };
+    const transferSheet = ix.from !== null && ix.to !== null;
+    if (!transferSheet && ix.account === null) continue;
+    for (let n = headerAt + 1; n < sheet.rows.length; n++) {
+      const raw = sheet.rows[n];
+      if (!raw.some((v) => cellText(v))) continue;
+      const kind = kindOf(cellAt(raw, ix.kind), transferSheet);
+      const date = importDate(cellAt(raw, ix.date));
+      const amount = importAmount(cellAt(raw, ix.amount));
+      const accountLabel = cellText(cellAt(raw, ix.account));
+      const fromLabel = cellText(cellAt(raw, ix.from));
+      const toLabel = cellText(cellAt(raw, ix.to));
+      const primary = cellText(cellAt(raw, ix.firstCategory));
+      const secondary = cellText(cellAt(raw, ix.secondCategory));
+      const categoryLabel = [primary, secondary].filter(Boolean).join(' / ');
+      const notes = cellText(cellAt(raw, ix.notes));
+      const tags = cellText(cellAt(raw, ix.tags)).split(/[，,、;；\s]+/).filter(Boolean).slice(0, 30);
+      const book = cellText(cellAt(raw, ix.book));
+      const split = cellText(cellAt(raw, ix.split));
+      if (!cellText(cellAt(raw, ix.time))) warnings.missingTime++;
+      const include = cellText(cellAt(raw, ix.inSummary)).toLowerCase();
+      const budget = cellText(cellAt(raw, ix.inBudget)).toLowerCase();
+      if (book) warnings.books.add(book);
+      if (split) warnings.split++;
+      if (budget === '否' || budget === 'no' || budget === 'false') warnings.budgetFlag++;
+      const base = {
+        sheet: sheet.name,
+        sheet_no: sheetNo,
+        row_number: raw._rowNumber || n + 1,
+        kind,
+        amount,
+        occurred_at: date ? `${date}T${importTime(cellAt(raw, ix.time))}` : '',
+        account_label: accountLabel,
+        from_label: fromLabel,
+        to_label: toLabel,
+        category_label: categoryLabel,
+        description: notes,
+        tags,
+        included: !['否', 'no', 'false'].includes(include.toLowerCase()),
+      };
+      if (!base.included) {
+        warnings.excluded++;
+        output.push({ ...base, problem: '源文件设置为不计入收支，已排除' });
+        continue;
+      }
+      if (!kind) base.problem = '无法识别收支类型';
+      else if (!date) base.problem = '日期缺失或格式无法识别';
+      else if (!Number.isFinite(amount) || amount <= 0) base.problem = '金额必须是正数';
+      else if (kind === 'transfer' && (!fromLabel || !toLabel)) base.problem = '转账缺少转出或转入账户';
+      else if (kind === 'transfer' && fromLabel === toLabel) base.problem = '转入和转出账户不能相同';
+      output.push(base);
+    }
+  }
+  return { rows: output, warnings };
+}
+
+function categoryName(category) {
+  const parent = S.categories.find((c) => c.id === category.parent_id);
+  return parent ? `${parent.name} / ${category.name}` : category.name;
+}
+
+function matchImportCategory(label, kind) {
+  if (!label) return null;
+  const parts = label.split(' / ');
+  const candidates = S.categories.filter((c) => c.kind === kind && c.name === parts[parts.length - 1]);
+  const exact = candidates.filter((c) => {
+    const parent = S.categories.find((p) => p.id === c.parent_id);
+    return parts.length < 2 || (parent && parent.name === parts[0]);
+  });
+  return exact.length === 1 ? exact[0].id : null;
+}
+
+async function sha256File(file) {
+  const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function startSpreadsheetImport(file) {
+  await loadRefs();
+  const rawSheets = await window.JotLedgerXlsx.read(file);
+  const parsed = parseLedgerWorkbook(rawSheets);
+  if (!parsed.rows.length) throw new Error('没有找到兼容的账单表。需要「日期、类型、金额、账户」列，或「日期、金额、转出账户、转入账户」列。');
+  if (parsed.rows.length > 50000) throw new Error('单个文件最多导入 50,000 行');
+  const fileHash = await sha256File(file);
+  const rows = parsed.rows;
+  const usable = rows.filter((r) => !r.problem);
+  const accountLabels = [...new Set(usable.flatMap((r) => r.kind === 'transfer' ? [r.from_label, r.to_label] : [r.account_label]).filter(Boolean))];
+  const categoryKeys = [...new Map(usable.filter((r) => r.category_label && r.kind !== 'transfer').map((r) => [`${r.kind}\u0000${r.category_label}`, { kind: r.kind, label: r.category_label }])).values()];
+  const content = h('div', {});
+  const rateBox = h('div', {});
+  const transferAmountBox = h('div', {});
+  const preview = h('div', {});
+  const resultBox = h('div', {});
+  const defaultCurrency = h('input', { value: curCode(), maxlength: 3, autocapitalize: 'characters', placeholder: 'CAD' });
+  const accountInputs = new Map();
+  const categoryInputs = new Map();
+  const accountById = new Map(S.accounts.map((a) => [a.id, a]));
+  const sourceAccountId = (label) => {
+    const control = accountInputs.get(label);
+    return control ? (control.value || null) : null;
+  };
+  const currentPlan = [];
+  const lookupRates = new Map();
+  const rateInputs = new Map();
+  const toAmountInputs = new Map();
+  let checked = false;
+  const markMappingsChanged = () => { checked = false; clear(preview); };
+
+  const accountBlock = h('div', {});
+  if (accountLabels.length) {
+    accountBlock.append(h('h3', { class: 'small', text: '账户匹配' }));
+    accountBlock.append(h('p', { class: 'small muted', text: '普通交易可不关联账户；转账必须匹配两个现有账户。若文件里的账户尚未建档，请先添加账户再导入。' }));
+    for (const label of accountLabels) {
+      const match = S.accounts.filter((a) => a.name === label);
+      const options = [['', '不关联（转账必须选择）'], ...S.accounts.map((a) => [a.id, `${a.name} · ${a.currency}${a.archived ? ' · 已归档' : ''}`])];
+      const input = sel(options, match.length === 1 ? match[0].id : '');
+      input.addEventListener('change', markMappingsChanged);
+      accountInputs.set(label, input);
+      accountBlock.append(field(label, input));
+    }
+  }
+  const categoryBlock = h('div', {});
+  if (categoryKeys.length) {
+    categoryBlock.append(h('h3', { class: 'small', text: '分类匹配（可留空）' }));
+    for (const item of categoryKeys) {
+      const key = `${item.kind}\u0000${item.label}`;
+      const existing = matchImportCategory(item.label, item.kind);
+      const choices = S.categories.filter((c) => c.kind === item.kind).map((c) => [c.id, categoryName(c)]);
+      const input = sel([['', '不设置分类'], ...choices], existing || '');
+      input.addEventListener('change', markMappingsChanged);
+      categoryInputs.set(key, input);
+      categoryBlock.append(field(item.label, input));
+    }
+  }
+
+  const makePlan = () => {
+    currentPlan.length = 0;
+    const fileCurrency = defaultCurrency.value.trim().toUpperCase();
+    const baseCurrency = curCode().toUpperCase();
+    if (!/^[A-Z]{3}$/.test(fileCurrency)) throw new Error('默认币种请填写 3 位 ISO 代码，例如 CAD');
+    const rowErrors = [];
+    for (const source of rows) {
+      if (source.problem) { rowErrors.push(source); continue; }
+      const tx = {
+        kind: source.kind,
+        amount: String(source.amount),
+        occurred_at: source.occurred_at,
+        merchant: source.category_label || (source.kind === 'income' ? '导入收入' : source.kind === 'transfer' ? '账户转账' : '导入支出'),
+        description: source.description || null,
+        tags: source.tags,
+        row_number: source.row_number,
+        idempotency_key: `xlsx:${fileHash.slice(0, 36)}:${source.sheet_no}:${source.row_number}`,
+      };
+      if (source.kind === 'transfer') {
+        tx.account_id = sourceAccountId(source.from_label);
+        tx.to_account_id = sourceAccountId(source.to_label);
+        if (!tx.account_id || !tx.to_account_id) { rowErrors.push({ ...source, problem: '转账需要为转出和转入账户都选择现有账户' }); continue; }
+        if (tx.account_id === tx.to_account_id) { rowErrors.push({ ...source, problem: '转入和转出账户不能相同' }); continue; }
+        const from = accountById.get(tx.account_id);
+        const to = accountById.get(tx.to_account_id);
+        tx.currency = from.currency;
+        tx.to_currency = to.currency;
+        if (tx.currency === tx.to_currency) tx.to_amount = tx.amount;
+        else {
+          const amountKey = `${source.sheet_no}:${source.row_number}`;
+          const amountInput = toAmountInputs.get(amountKey);
+          if (!amountInput || !Number.isFinite(Number(amountInput.value)) || Number(amountInput.value) <= 0) {
+            rowErrors.push({ ...source, problem: '跨币种转账需要填写转入金额' });
+            continue;
+          }
+          tx.to_amount = amountInput.value;
+        }
+      } else {
+        tx.account_id = sourceAccountId(source.account_label);
+        tx.currency = accountById.get(tx.account_id)?.currency || fileCurrency;
+        const key = `${source.kind}\u0000${source.category_label}`;
+        tx.category_id = categoryInputs.get(key)?.value || null;
+        tx.category_label = source.category_label || '';
+      }
+      const rateInput = rateInputs.get(tx.currency);
+      if (tx.currency !== baseCurrency && rateInput) {
+        const rate = Number(rateInput.value);
+        if (!Number.isFinite(rate) || rate <= 0) { rowErrors.push({ ...source, problem: `请填写有效的 ${tx.currency}→${baseCurrency} 汇率` }); continue; }
+        tx.exchange_rate = rate;
+        const lookedUp = lookupRates.get(tx.currency);
+        tx.fx_source = lookedUp && Number(rateInput.value) === lookedUp.rate ? (lookedUp.source === 'manual' ? 'manual' : 'auto') : 'manual';
+      }
+      currentPlan.push(tx);
+    }
+    return { fileCurrency, baseCurrency, rowErrors };
+  };
+
+  const renderPreview = (rowErrors = []) => {
+    clear(preview);
+    preview.append(h('div', { class: 'notice', text: `可导入 ${currentPlan.length} 行；${rowErrors.length} 行将跳过或需补充信息。文件仅在本机解析，只有确认的账单字段会发送到 JotLedger。` }));
+    if (parsed.warnings.excluded || parsed.warnings.budgetFlag || parsed.warnings.split || parsed.warnings.books.size || parsed.warnings.missingTime) {
+      preview.append(h('p', { class: 'small muted', text: `源文件信息提示：不计入收支 ${parsed.warnings.excluded} 行（已排除）；不计入预算 ${parsed.warnings.budgetFlag} 行（应用中没有对应的单笔标记）；分摊明细 ${parsed.warnings.split} 行；账本 ${parsed.warnings.books.size} 种（应用使用当前用户账本）；缺少时间 ${parsed.warnings.missingTime} 行（按 12:00 记录）。` }));
+    }
+    if (rowErrors.length) {
+      const details = h('div', { class: 'small' });
+      rowErrors.slice(0, 20).forEach((r) => details.append(h('div', { class: 'muted', text: `${r.sheet} 第 ${r.row_number} 行：${r.problem}` })));
+      if (rowErrors.length > 20) details.append(h('div', { class: 'muted', text: `还有 ${rowErrors.length - 20} 行问题` }));
+      preview.append(details);
+    }
+    const sample = currentPlan.slice(0, 12);
+    if (sample.length) {
+      const list = h('div', { class: 'card', style: 'padding:10px;margin-top:10px' });
+      sample.forEach((r) => list.append(h('div', { class: 'row between small', style: 'padding:5px 0;border-bottom:1px solid var(--line)' },
+        h('span', { class: 'muted', text: `${r.occurred_at.replace('T', ' ')} · ${r.kind === 'income' ? '收入' : r.kind === 'transfer' ? '转账' : '支出'}` }),
+        h('span', { text: `${r.amount} ${r.currency}` }))));
+      preview.append(list);
+    }
+  };
+
+  const checkBtn = h('button', { class: 'btn secondary block', text: '检查映射与汇率', onclick: () => guard(async () => {
+    checked = true;
+    const currency = defaultCurrency.value.trim().toUpperCase();
+    const ledgerBaseCurrency = curCode().toUpperCase();
+    if (!/^[A-Z]{3}$/.test(currency)) throw new Error('默认币种请填写 3 位 ISO 代码，例如 CAD');
+    const currencies = new Set();
+    clear(rateBox);
+    clear(transferAmountBox);
+    toAmountInputs.clear();
+    for (const source of usable) {
+      if (source.kind === 'transfer') {
+        const from = accountById.get(sourceAccountId(source.from_label));
+        const to = accountById.get(sourceAccountId(source.to_label));
+        if (from) currencies.add(from.currency);
+        if (to && from && from.currency !== to.currency) {
+          const amountKey = `${source.sheet_no}:${source.row_number}`;
+          const input = h('input', { type: 'number', min: '0', step: '0.01', inputmode: 'decimal', placeholder: `${to.currency} 转入金额` });
+          toAmountInputs.set(amountKey, input);
+          transferAmountBox.append(field(`第 ${source.row_number} 行转入金额（${to.currency}）`, input));
+        }
+      } else {
+        currencies.add(accountById.get(sourceAccountId(source.account_label))?.currency || currency);
+      }
+    }
+    rateInputs.clear();
+    lookupRates.clear();
+    for (const cur of currencies) {
+      if (cur === ledgerBaseCurrency) continue;
+      let found = null;
+      try {
+        const result = await api(`/api/fx/rates?base=${encodeURIComponent(cur)}&symbols=${encodeURIComponent(ledgerBaseCurrency)}`);
+        found = result.rates?.[ledgerBaseCurrency] || null;
+      } catch { found = null; }
+      lookupRates.set(cur, found);
+      const input = h('input', { type: 'number', min: '0', step: '0.000001', inputmode: 'decimal', placeholder: `1 ${cur} = ? ${ledgerBaseCurrency}`, value: found && found.source !== 'fallback' ? String(found.rate) : '' });
+      rateInputs.set(cur, input);
+      rateBox.append(field(`${cur} → ${ledgerBaseCurrency} 汇率${found && found.source !== 'fallback' ? `（${found.source}${found.rate_date ? ` · ${found.rate_date}` : ''}）` : '（未查到，请手动填写）'}`, input));
+    }
+    const planned = makePlan();
+    renderPreview(planned.rowErrors);
+  }) });
+
+  const importBtn = h('button', { class: 'btn block', text: '确认并导入', onclick: () => guard(async () => {
+    if (!checked) { toast('请先检查映射与汇率'); return; }
+    const planned = makePlan();
+    renderPreview(planned.rowErrors);
+    if (!currentPlan.length) throw new Error('没有可导入的有效行');
+    if (!confirm(`确认导入 ${currentPlan.length} 行账单？重复行会自动跳过。`)) return;
+    importBtn.disabled = true;
+    clear(resultBox);
+    let imported = 0, duplicates = 0;
+    const errors = [];
+    for (let i = 0; i < currentPlan.length; i += 50) {
+      const batch = currentPlan.slice(i, i + 50);
+      const result = await api('/api/import/spreadsheet', { method: 'POST', body: { transactions: batch } });
+      imported += result.imported || 0;
+      duplicates += result.duplicates || 0;
+      errors.push(...(result.errors || []));
+      resultBox.textContent = `处理中：${Math.min(i + batch.length, currentPlan.length)} / ${currentPlan.length}`;
+    }
+    clear(resultBox);
+    resultBox.append(h('div', { class: errors.length ? 'notice' : 'notice ok', text: `完成：导入 ${imported} 行，重复跳过 ${duplicates} 行，失败 ${errors.length} 行。` }));
+    errors.slice(0, 20).forEach((e) => resultBox.append(h('div', { class: 'small muted', text: `源文件第 ${e.row_number} 行：${e.error}` })));
+    importBtn.disabled = false;
+    if (!errors.length) toast(`已导入 ${imported} 行`);
+  }) });
+
+  defaultCurrency.addEventListener('input', markMappingsChanged);
+
+  content.append(h('p', { class: 'small muted', text: `文件：${file.name} · ${rows.length} 行识别到。币种列缺失时，账户交易使用所选账户币种；未关联账户的交易使用下方默认币种。` }),
+    field('未关联账户时的默认币种', defaultCurrency), accountBlock, categoryBlock, checkBtn, transferAmountBox, rateBox, preview, importBtn, resultBox);
+  openDrawer('导入 Excel 账单', content);
+}
+
+function spreadsheetImportCard() {
+  const input = h('input', { type: 'file', accept: '.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', class: 'hidden' });
+  input.addEventListener('change', () => guard(async () => {
+    const file = input.files?.[0];
+    input.remove();
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.xlsx')) throw new Error('目前支持 .xlsx 文件');
+    await startSpreadsheetImport(file);
+  }));
+  return h('div', { class: 'card' }, h('h2', { text: 'Excel 账单导入' }),
+    h('p', { class: 'small muted', text: '支持收支账单和内部转账工作表。文件在本机预览，账户、分类、币种或汇率缺失时可在确认前补充；重复文件行会自动去重。' }),
+    h('button', { class: 'btn secondary', text: '选择 .xlsx 文件', onclick: () => { document.body.append(input); input.click(); } }));
 }
 
 async function aiSettingsCards(view) {
@@ -970,7 +1498,7 @@ async function aiSettingsCards(view) {
   // --- Card 3: backup / vault ---
   const pass = h('input', { type: 'password', autocomplete: 'new-password', placeholder: '留空 = 明文导出（含 API Key）' });
   const withLedger = h('input', { type: 'checkbox' });
-  view.append(h('div', { class: 'card' }, h('h2', { text: '数据导出与个人密钥保险库' }),
+  view.append(spreadsheetImportCard(), h('div', { class: 'card' }, h('h2', { text: '数据导出与个人密钥保险库' }),
     h('h3', { class: 'small', text: '① 数据库备份（不含任何密钥）' }),
     h('p', { class: 'small muted', text: '账户、分类、账单、明细、小票指针、周期规则、预算与 AI 用量。小票图片文件本身在 R2，不在备份内。' }),
     h('div', { class: 'btnrow' },
@@ -980,7 +1508,9 @@ async function aiSettingsCards(view) {
       h('button', { class: 'btn secondary', text: '导入恢复', onclick: () => pickJsonFile(async (obj) => {
         if (!confirm('导入将按 ID 写入/覆盖你自己的同 ID 数据（不会删除现有数据）。继续？')) return;
         const r = await api('/api/import/database', { method: 'POST', body: obj });
-        toast(`已导入 ${Object.values(r.imported).reduce((a, b) => a + b, 0)} 行`); render();
+        const imported = Object.values(r.imported).filter((n) => Number.isFinite(n)).reduce((a, b) => a + b, 0);
+        const skipped = r.imported.skipped || {};
+        toast(`已导入 ${imported} 行，跳过 ${Number(skipped.transactions || 0) + Number(skipped.receipts || 0)} 项`); render();
       }) })),
     h('h3', { class: 'small', style: 'margin-top:16px', text: '② 个人数据与密钥保险库' }),
     h('p', { class: 'small muted', text: '包含个人资料、AI 设置与 API Key、Token 元数据（Token 明文无法找回）。设置密码后以 PBKDF2 + AES-256-GCM 加密。' }),
@@ -1017,7 +1547,11 @@ async function boot() {
     toast('无法连接服务器');
     return;
   }
-  if (!S.me.authenticated) { showLogin(S.me); return; }
+  if (!S.me.authenticated) {
+    if (S.me.auth_mode === 'entra' && S.me.login_url) startEntraLogin(S.me.login_url);
+    else showLogin(S.me);
+    return;
+  }
   const initial = (location.hash || '').replace('#/', '');
   go(TITLES[initial] ? initial : 'overview');
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});

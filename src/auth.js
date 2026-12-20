@@ -1,4 +1,4 @@
-// Authentication: single | access | entra (OIDC Authorization Code + PKCE), plus per-user API tokens.
+// Authentication: single | access (verified Cloudflare Access JWT) | entra (validated OIDC), plus per-user API tokens.
 import {
   json, errorResponse, readJson, uuid, nowIso, sha256Hex, randomHex, ensureUser, str,
   b64urlEncode, b64urlDecodeToBytes, b64urlDecodeToString, HttpError,
@@ -8,10 +8,12 @@ const SESSION_COOKIE = 'jgz_session';
 const OAUTH_COOKIE = 'jgz_oauth';
 const SESSION_TTL_S = 7 * 24 * 3600;
 const OAUTH_TTL_S = 600;
+const JWKS_TTL_MS = 24 * 3600_000;
 
 export function authMode(env) {
-  const m = (env.AUTH_MODE || 'single').toLowerCase();
-  return ['single', 'access', 'entra'].includes(m) ? m : 'single';
+  const m = String(env.AUTH_MODE || 'access').trim().toLowerCase();
+  if (!['single', 'access', 'entra'].includes(m)) throw new HttpError(500, 'AUTH_MODE must be single, access, or entra');
+  return m;
 }
 
 // ---------- cookies & HMAC ----------
@@ -64,32 +66,82 @@ async function verifyValue(env, token) {
   }
 }
 
-// ---------- Cloudflare Access (optional JWT verification) ----------
+// ---------- Cloudflare Access (required JWT verification in access mode) ----------
 
 let jwksCache = { at: 0, keys: null, domain: '' };
 
 async function verifyAccessJwt(env, request) {
   const jwt = request.headers.get('Cf-Access-Jwt-Assertion');
   if (!jwt) return null;
-  const [h, p, s] = jwt.split('.');
-  if (!h || !p || !s) return null;
+  const [h, p, s, extra] = jwt.split('.');
+  if (!h || !p || !s || extra !== undefined) return null;
   const header = JSON.parse(b64urlDecodeToString(h));
   const payload = JSON.parse(b64urlDecodeToString(p));
-  const domain = env.ACCESS_TEAM_DOMAIN;
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string') return null;
+  const domain = String(env.ACCESS_TEAM_DOMAIN || '').replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase();
+  if (!domain) return null;
   if (!jwksCache.keys || jwksCache.domain !== domain || Date.now() - jwksCache.at > 3600_000) {
     const res = await fetch(`https://${domain}/cdn-cgi/access/certs`);
     if (!res.ok) return null;
     jwksCache = { at: Date.now(), keys: (await res.json()).keys || [], domain };
   }
-  const jwk = jwksCache.keys.find((k) => k.kid === header.kid);
+  let jwk = jwksCache.keys.find((k) => k.kid === header.kid);
+  if (!jwk) {
+    const res = await fetch(`https://${domain}/cdn-cgi/access/certs`);
+    if (!res.ok) return null;
+    jwksCache = { at: Date.now(), keys: (await res.json()).keys || [], domain };
+    jwk = jwksCache.keys.find((k) => k.kid === header.kid);
+  }
   if (!jwk) return null;
   const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
   const ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, b64urlDecodeToBytes(s), new TextEncoder().encode(`${h}.${p}`));
   if (!ok) return null;
   const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
   if (!aud.includes(env.ACCESS_AUD)) return null;
-  if (payload.exp && payload.exp < Date.now() / 1000) return null;
-  return payload.email || null;
+  const now = Date.now() / 1000;
+  if (payload.iss !== `https://${domain}` || !Number.isFinite(payload.exp) || payload.exp < now ||
+      (Number.isFinite(payload.nbf) && payload.nbf > now + 60)) return null;
+  return typeof payload.email === 'string' && payload.email.includes('@') ? payload.email : null;
+}
+
+let entraJwksCache = { at: 0, tenant: '', keys: [] };
+
+async function entraKeys(tenant, force = false) {
+  if (!force && entraJwksCache.tenant === tenant && Date.now() - entraJwksCache.at < JWKS_TTL_MS) {
+    return entraJwksCache.keys;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`https://login.microsoftonline.com/${encodeURIComponent(tenant)}/discovery/v2.0/keys`, { signal: controller.signal });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const keys = Array.isArray(data.keys) ? data.keys : [];
+    entraJwksCache = { at: Date.now(), tenant, keys };
+    return keys;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function verifyEntraSignature(idToken, tenant) {
+  try {
+    const [h, p, s, extra] = idToken.split('.');
+    if (!h || !p || !s || extra !== undefined) return false;
+    const header = JSON.parse(b64urlDecodeToString(h));
+    if (header.alg !== 'RS256' || typeof header.kid !== 'string') return false;
+    let keys = await entraKeys(tenant);
+    let jwk = keys.find((candidate) => candidate.kid === header.kid);
+    if (!jwk) {
+      keys = await entraKeys(tenant, true);
+      jwk = keys.find((candidate) => candidate.kid === header.kid);
+    }
+    if (!jwk) return false;
+    const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+    return crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, b64urlDecodeToBytes(s), new TextEncoder().encode(`${h}.${p}`));
+  } catch {
+    return false;
+  }
 }
 
 // ---------- authenticate ----------
@@ -126,16 +178,9 @@ export async function authenticate(request, env) {
   }
 
   if (mode === 'access') {
+    if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD) throw new HttpError(500, 'Cloudflare Access requires ACCESS_TEAM_DOMAIN and ACCESS_AUD');
     let email = null;
-    if (env.ACCESS_TEAM_DOMAIN && env.ACCESS_AUD) {
-      try {
-        email = await verifyAccessJwt(env, request);
-      } catch {
-        email = null;
-      }
-    } else {
-      email = request.headers.get('Cf-Access-Authenticated-User-Email');
-    }
+    try { email = await verifyAccessJwt(env, request); } catch { email = null; }
     if (!email) return null;
     email = email.trim().toLowerCase();
     const id = `acc_${(await sha256Hex(email)).slice(0, 24)}`;
@@ -176,13 +221,26 @@ function entraConfig(env, url) {
   };
 }
 
+function safeReturnPath(value) {
+  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) return '/';
+  try {
+    const base = 'https://jotledger.invalid';
+    const target = new URL(value, base);
+    if (target.origin !== base) return '/';
+    return `${target.pathname}${target.search}${target.hash}`;
+  } catch {
+    return '/';
+  }
+}
+
 async function entraLogin(request, env, url) {
   const cfg = entraConfig(env, url);
   const state = randomHex(16);
   const nonce = randomHex(16);
   const verifier = randomHex(32);
   const challenge = b64urlEncode(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
-  const cookie = await signValue(env, { state, nonce, verifier, exp: Math.floor(Date.now() / 1000) + OAUTH_TTL_S });
+  const returnTo = safeReturnPath(url.searchParams.get('return_to'));
+  const cookie = await signValue(env, { state, nonce, verifier, returnTo, exp: Math.floor(Date.now() / 1000) + OAUTH_TTL_S });
   const auth = new URL(cfg.authorizeUrl);
   auth.search = new URLSearchParams({
     client_id: cfg.clientId,
@@ -224,8 +282,7 @@ async function entraCallback(request, env, url) {
   if (!tokenRes.ok) return errorResponse(502, 'Entra token exchange failed');
   const tok = await tokenRes.json();
   if (!tok.id_token) return errorResponse(502, 'Entra returned no id_token');
-  // The id_token is received directly from the token endpoint over TLS (OIDC Core 3.1.3.7),
-  // so we validate claims rather than the signature.
+  // Validate the ID token signature against Microsoft's rotating public signing keys.
   let claims;
   try {
     claims = JSON.parse(b64urlDecodeToString(tok.id_token.split('.')[1]));
@@ -234,17 +291,24 @@ async function entraCallback(request, env, url) {
   }
   const now = Math.floor(Date.now() / 1000);
   const genericTenant = ['common', 'organizations', 'consumers'].includes(cfg.tenant);
-  if (claims.aud !== cfg.clientId || claims.nonce !== oauth.nonce || (claims.exp && claims.exp < now)) {
+  const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  const tenantId = String(claims.tid || '').toLowerCase();
+  const expectedIssuer = `https://login.microsoftonline.com/${tenantId}/v2.0`;
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(tenantId) ||
+      !(await verifyEntraSignature(tok.id_token, tenantId)) || !audiences.includes(cfg.clientId) || claims.nonce !== oauth.nonce ||
+      String(claims.iss || '').toLowerCase() !== expectedIssuer || !Number.isFinite(claims.iat) || claims.iat > now + 60 ||
+      !Number.isFinite(claims.exp) || claims.exp < now ||
+      (Number.isFinite(claims.nbf) && claims.nbf > now + 60)) {
     return errorResponse(401, 'id_token validation failed');
   }
-  if (!genericTenant && claims.tid !== cfg.tenant) return errorResponse(403, 'Tenant mismatch');
+  if (!genericTenant && tenantId !== cfg.tenant.toLowerCase()) return errorResponse(403, 'Tenant mismatch');
   const oid = claims.oid || claims.sub;
   if (!oid) return errorResponse(401, 'id_token missing subject');
   const userId = genericTenant ? `entra_${claims.tid}_${oid}` : `entra_${oid}`;
   const email = (claims.email || claims.preferred_username || '').toLowerCase() || null;
   await ensureUser(env, { id: userId, email, displayName: claims.name || email, provider: 'entra' });
   const session = await signValue(env, { uid: userId, exp: now + SESSION_TTL_S });
-  const res = new Response(null, { status: 302, headers: { Location: '/', 'Cache-Control': 'no-store' } });
+  const res = new Response(null, { status: 302, headers: { Location: safeReturnPath(oauth.returnTo), 'Cache-Control': 'no-store' } });
   res.headers.append('Set-Cookie', cookieString(SESSION_COOKIE, session, url, SESSION_TTL_S));
   res.headers.append('Set-Cookie', cookieString(OAUTH_COOKIE, '', url, 0));
   return res;
@@ -265,7 +329,7 @@ export async function handleAuthRoutes(request, env, url) {
 
   if (path === '/api/auth/me' && request.method === 'GET') {
     const a = await authenticate(request, env);
-    return json({
+    const res = json({
       auth_mode: mode,
       authenticated: !!a,
       via: a ? a.via : null,
@@ -273,6 +337,11 @@ export async function handleAuthRoutes(request, env, url) {
       login_url: mode === 'entra' ? '/api/auth/login' : null,
       logout_url: mode === 'entra' ? '/api/auth/logout' : null,
     });
+    if (a?.via === 'session') {
+      const session = await signValue(env, { uid: a.user.id, exp: Math.floor(Date.now() / 1000) + SESSION_TTL_S });
+      res.headers.append('Set-Cookie', cookieString(SESSION_COOKIE, session, url, SESSION_TTL_S));
+    }
+    return res;
   }
   if (mode !== 'entra') return errorResponse(404, `Not available when AUTH_MODE=${mode}`);
 
@@ -300,6 +369,7 @@ export async function handleTokenRoutes(ctx) {
   const id = m[1];
 
   if (!id && request.method === 'GET') {
+    if (ctx.via === 'token') return errorResponse(403, 'API tokens cannot list tokens');
     const { results } = await env.DB.prepare(
       'SELECT id, name, last_used_at, revoked_at, created_at FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC'
     ).bind(user.id).all();
@@ -319,6 +389,7 @@ export async function handleTokenRoutes(ctx) {
     return json({ id: tid, name, token, created_at: now }, 201);
   }
   if (id && request.method === 'DELETE') {
+    if (ctx.via === 'token') return errorResponse(403, 'API tokens cannot revoke tokens');
     const r = await env.DB.prepare(
       'UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL'
     ).bind(nowIso(), id, user.id).run();

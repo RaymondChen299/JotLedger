@@ -6,3 +6,7 @@ node_modules/
 dist/
 .DS_Store
 *.log
+
+# Local handoff and roadmap notes (kept outside public commits)
+/AGENTS.md
+/TODO.md

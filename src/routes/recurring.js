@@ -4,6 +4,7 @@ import {
   todayInTz, utcToday, addDays, daysInMonth,
 } from '../utils.js';
 import { createTransaction } from './transactions.js';
+import { getRate, loadCurrencySettings } from '../fx.js';
 
 const SCHEDULES = ['monthly', 'weekly', 'interval', 'daily', 'yearly'];
 const MAX_CATCHUP_RUNS = 62;
@@ -214,6 +215,12 @@ export async function processDueRecurringRules(env, { userId = null, ruleId = nu
       }
       const user = users.get(rule.user_id);
       if (!user) continue;
+      const currencySettings = await loadCurrencySettings(env, user);
+      let fx = { rate: 1, source: 'fallback', rate_date: null, stale: false };
+      if (rule.currency !== user.default_currency &&
+          (currencySettings.auto_fx_enabled || currencySettings.manual_rates[`${rule.currency}:${user.default_currency}`] || currencySettings.manual_rates[`${user.default_currency}:${rule.currency}`])) {
+        fx = await getRate(env, user, rule.currency, user.default_currency);
+      }
       const today = [todayInTz(user.timezone), utcToday()].sort().pop();
       const accountId = await refExists(env, 'accounts', user.id, rule.account_id);
       const categoryId = await refExists(env, 'categories', user.id, rule.category_id);
@@ -228,6 +235,10 @@ export async function processDueRecurringRules(env, { userId = null, ruleId = nu
           description: rule.name,
           amount_cents: rule.amount_cents,
           currency: rule.currency,
+          exchange_rate: fx.rate,
+          fx_source: fx.source === 'fallback' || fx.source === 'same' ? null : (fx.source === 'manual' ? 'manual' : 'auto'),
+          exchange_rate_date: fx.rate_date,
+          exchange_rate_provider: fx.source === 'fallback' || fx.source === 'same' ? null : fx.source,
           account_id: accountId,
           category_id: categoryId,
           occurred_at: `${next}T09:00:00`,

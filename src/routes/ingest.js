@@ -8,6 +8,7 @@ import {
   ALLOWED_RECEIPT_MIME, MAX_RECEIPT_BYTES,
 } from '../storage.js';
 import { createTransaction, getTransactionFull, itemsFromBody } from './transactions.js';
+import { getRate, loadCurrencySettings } from '../fx.js';
 
 const MAX_AUDIO_BYTES = 10 * 1024 * 1024;
 
@@ -66,22 +67,43 @@ async function parseRequest(request) {
   return { fields, files };
 }
 
-function matchAccount(accounts, hint) {
-  const h = str(hint, 80)?.toLowerCase();
-  if (!h) return null;
-  const last4 = /(\d{4})(?!.*\d)/.exec(h)?.[1];
-  if (last4) {
-    const a = accounts.find((x) => x.last4 === last4);
-    if (a) return a;
-  }
-  const fuzzy = (v) => {
-    const s = (v || '').toLowerCase();
-    return s.length >= 2 && (h.includes(s) || s.includes(h));
+function normalizedBrand(value) {
+  const s = String(value || '').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]/g, '');
+  if (/americanexpress|amex/.test(s) || /^ae(?:\d|$)/.test(s)) return 'amex';
+  if (/mastercard|万事达/.test(s) || /^mc(?:\d|$)/.test(s)) return 'mastercard';
+  if (/unionpay|银联/.test(s)) return 'unionpay';
+  if (/visa|维萨/.test(s)) return 'visa';
+  if (/discover/.test(s)) return 'discover';
+  if (/jcb/.test(s)) return 'jcb';
+  if (/interac/.test(s)) return 'interac';
+  return s || null;
+}
+
+function matchAccount(accounts, { hint = null, brand = null, last4 = null } = {}) {
+  const h = str(hint, 80)?.toLowerCase() || '';
+  const digits = String(last4 || '').replace(/\D/g, '').slice(-4) || /(\d{4})(?!.*\d)/.exec(h)?.[1] || null;
+  const wantedBrand = normalizedBrand(brand || h);
+  const fuzzy = (a, value) => {
+    const s = String(value || '').toLowerCase();
+    return s.length >= 2 && (s.includes(a) || a.includes(s));
   };
-  return accounts.find((a) => (a.name || '').toLowerCase() === h)
-    || accounts.find((a) => fuzzy(a.name))
-    || accounts.find((a) => fuzzy(a.institution))
-    || null;
+  const scored = accounts.map((account) => {
+    const accountBrand = normalizedBrand(account.card_brand || account.name || account.institution);
+    const lastMatches = !!digits && account.last4 === digits;
+    const brandMatches = !!wantedBrand && accountBrand === wantedBrand;
+    const name = String(account.name || '').toLowerCase();
+    const institution = String(account.institution || '').toLowerCase();
+    const exactName = !!h && name === h;
+    const fuzzyName = !!h && (fuzzy(h, name) || fuzzy(h, institution));
+    const score = lastMatches && brandMatches ? 100 : lastMatches ? 80 : exactName ? 60 : fuzzyName ? 40 : brandMatches ? 25 : 0;
+    return { account, score };
+  }).filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score || Number(b.account.is_default) - Number(a.account.is_default));
+  if (!scored.length) return null;
+  if (scored[0].score === 25 && scored.filter((x) => x.score === 25).length > 1) {
+    return scored.find((x) => x.account.is_default)?.account || null;
+  }
+  return scored[0].account;
 }
 
 function matchCategory(categories, name, kind) {
@@ -166,10 +188,44 @@ async function ingest(ctx) {
     if (!occurredAt) throw new HttpError(400, 'occurred_at is not a valid date/time');
   } else if (P.occurred_at) occurredAt = P.occurred_at;
 
+  const amount = explicitAmount !== undefined && explicitAmount !== null ? explicitAmount : P.amount_cents ?? null;
+  const amountFromParser = !(explicitAmount !== undefined && explicitAmount !== null);
   const currency = (str(f.currency, 3) || P.currency || user.default_currency).toUpperCase();
-  const rate = f.exchange_rate ? Number(f.exchange_rate) : 1.0;
-  if (currency !== user.default_currency && !(f.exchange_rate && rate > 0)) {
-    notices.push(`币种 ${currency} 与默认币种 ${user.default_currency} 不同且未提供汇率，已按 1.0 记录，请在账单中修正。`);
+  if (!/^[A-Z]{3}$/.test(currency)) throw new HttpError(400, 'currency must be a 3-letter ISO code');
+  const manualProvided = f.exchange_rate !== undefined && f.exchange_rate !== null && String(f.exchange_rate).trim() !== '';
+  const manualRate = manualProvided ? Number(f.exchange_rate) : null;
+  if (manualProvided && (!Number.isFinite(manualRate) || manualRate <= 0)) throw new HttpError(400, 'exchange_rate must be a positive number');
+  const currencySettings = await loadCurrencySettings(env, user);
+  let rate = 1;
+  let fxSource = null;
+  let rateDate = null;
+  let rateProvider = null;
+  let exactBase = null;
+  if (currency !== user.default_currency) {
+    if (manualProvided) {
+      rate = manualRate;
+      fxSource = 'manual';
+      rateProvider = 'manual';
+    } else if (P.settled_currency === user.default_currency && Number.isInteger(P.settled_amount_cents) && P.settled_amount_cents > 0 && Number.isInteger(amount) && amount > 0) {
+      rate = P.settled_amount_cents / amount;
+      exactBase = P.settled_amount_cents;
+      fxSource = 'receipt';
+      rateProvider = 'receipt';
+    } else if (Number.isFinite(P.receipt_exchange_rate) && P.receipt_exchange_rate > 0) {
+      rate = P.receipt_exchange_rate;
+      fxSource = 'receipt';
+      rateProvider = 'receipt';
+    } else if (currencySettings.auto_fx_enabled || currencySettings.manual_rates[`${currency}:${user.default_currency}`] || currencySettings.manual_rates[`${user.default_currency}:${currency}`]) {
+      const found = await getRate(env, user, currency, user.default_currency);
+      if (found.source !== 'fallback') {
+        rate = found.rate;
+        fxSource = found.source === 'manual' ? 'manual' : 'auto';
+        rateDate = found.rate_date;
+        rateProvider = found.source;
+        if (found.stale) notices.push('汇率来自过期缓存，请确认金额后再保存。');
+      }
+    }
+    if (!fxSource) notices.push(`未能取得 ${currency} 到 ${user.default_currency} 的汇率，已按 1.0 暂存；请在账单中核对。`);
   }
 
   let account = null;
@@ -177,7 +233,8 @@ async function ingest(ctx) {
     account = accounts.find((a) => a.id === f.account_id);
     if (!account) throw new HttpError(400, 'account_id not found');
   } else {
-    account = matchAccount(accounts, f.card) || matchAccount(accounts, P.account_hint) || accounts.find((a) => a.is_default) || accounts[0] || null;
+    account = matchAccount(accounts, { hint: f.card || P.account_hint, brand: P.card_brand, last4: P.card_last4 })
+      || accounts.find((a) => a.is_default) || accounts[0] || null;
   }
 
   let category = null;
@@ -191,8 +248,6 @@ async function ingest(ctx) {
       || null;
   }
 
-  const amount = explicitAmount !== undefined && explicitAmount !== null ? explicitAmount : P.amount_cents ?? null;
-  const amountFromParser = !(explicitAmount !== undefined && explicitAmount !== null);
   const lineItems = f.line_items !== undefined && f.line_items !== ''
     ? itemsFromBody(typeof f.line_items === 'string' ? safeJson(f.line_items) : f.line_items)
     : P.line_items || [];
@@ -203,7 +258,11 @@ async function ingest(ctx) {
     description: str(f.description, 500) || P.description || null,
     amount_cents: amount,
     currency,
-    exchange_rate: rate > 0 ? rate : 1.0,
+    exchange_rate: rate,
+    _base_amount_cents: exactBase,
+    fx_source: fxSource,
+    exchange_rate_date: rateDate,
+    exchange_rate_provider: rateProvider,
     subtotal_cents: pick('subtotal'),
     tax_cents: pick('tax'),
     tax_label: str(f.tax_label, 60) || P.tax_label || (pick('tax') != null ? env.DEFAULT_TAX_LABEL || null : null),

@@ -6,11 +6,14 @@
 import { json, errorResponse, HttpError, readJson, nowIso, str, isCurrencyCode } from '../utils.js';
 import { sealApiKey, openApiKey, maskApiKey, encryptVault, decryptVault, VAULT_FORMAT } from '../crypto.js';
 import { loadAiSettings, effectiveSettings, resolveActiveKey, getAiUsage, testGeminiConnection, aiDailyMax, DEFAULT_FALLBACK_MODEL } from '../ai.js';
+import { DEFAULT_SYMBOL_MAP, loadCurrencySettings, getRate, refreshFxRates } from '../fx.js';
+import { applyBody, baseInput, createTransaction } from './transactions.js';
 
 const DB_FORMAT = 'jotledger-db-v1';
 const MAX_IMPORT_BYTES = 25 * 1024 * 1024;
 const MAX_IMPORT_ROWS = 100_000;
 const BATCH_SIZE = 50;
+const MAX_SPREADSHEET_BATCH = 50;
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const KEY_RE = /^[\x21-\x7e]{16,256}$/;
 const ACTIONS = ['stop', 'fallback_model'];
@@ -19,17 +22,23 @@ const MODEL_PRESETS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.6-
 
 // Ledger tables: whitelist of columns + conflict target. `user_id` is always forced to the caller.
 const LEDGER_TABLES = [
-  { name: 'accounts', pk: ['id'], cols: ['id', 'user_id', 'name', 'type', 'currency', 'institution', 'last4', 'balance_cents', 'credit_limit_cents', 'billing_day', 'is_default', 'archived', 'created_at', 'updated_at'], order: 'created_at' },
+  { name: 'accounts', pk: ['id'], cols: ['id', 'user_id', 'name', 'type', 'currency', 'institution', 'last4', 'balance_cents', 'credit_limit_cents', 'billing_day', 'is_default', 'archived', 'created_at', 'updated_at', 'card_brand', 'is_multicurrency', 'low_balance_alert_cents', 'payment_due_day', 'autopay_enabled', 'autopay_mode', 'autopay_fixed_cents', 'autopay_source_account_id', 'last_autopay_month', 'interest_enabled', 'annual_interest_rate', 'interest_compounding', 'interest_payout_day', 'last_interest_month'], order: 'created_at' },
   { name: 'categories', pk: ['id'], cols: ['id', 'user_id', 'name', 'name_en', 'kind', 'icon', 'color', 'parent_id', 'sort_order', 'created_at'], order: 'sort_order' },
-  { name: 'transactions', pk: ['id'], cols: ['id', 'user_id', 'kind', 'merchant', 'description', 'amount_cents', 'currency', 'exchange_rate', 'base_amount_cents', 'subtotal_cents', 'tax_cents', 'tax_label', 'tip_cents', 'discount_cents', 'account_id', 'category_id', 'payment_method', 'occurred_at', 'source', 'idempotency_key', 'tags_json', 'raw_input', 'ai_confidence', 'status', 'created_at', 'updated_at'], order: 'occurred_at' },
+  { name: 'transactions', pk: ['id'], cols: ['id', 'user_id', 'kind', 'merchant', 'description', 'amount_cents', 'currency', 'exchange_rate', 'base_amount_cents', 'subtotal_cents', 'tax_cents', 'tax_label', 'tip_cents', 'discount_cents', 'account_id', 'category_id', 'payment_method', 'occurred_at', 'source', 'idempotency_key', 'tags_json', 'raw_input', 'ai_confidence', 'status', 'created_at', 'updated_at', 'to_account_id', 'to_amount_cents', 'to_currency', 'fx_source', 'exchange_rate_date', 'exchange_rate_provider'], order: 'occurred_at' },
   { name: 'transaction_items', pk: ['id'], cols: ['id', 'transaction_id', 'user_id', 'name', 'quantity', 'unit_price_cents', 'total_cents', 'category_hint'], order: 'id' },
   { name: 'receipts', pk: ['id'], cols: ['id', 'transaction_id', 'user_id', 'storage_type', 'storage_key', 'mime_type', 'size_bytes', 'original_filename', 'ocr_json', 'created_at'], order: 'created_at' },
   { name: 'recurring_rules', pk: ['id'], cols: ['id', 'user_id', 'name', 'kind', 'merchant', 'amount_cents', 'currency', 'account_id', 'category_id', 'schedule_type', 'day_of_month', 'day_of_week', 'interval_days', 'next_run_date', 'last_run_date', 'auto_post', 'enabled', 'notes', 'created_at', 'updated_at'], order: 'created_at' },
   { name: 'budgets', pk: ['id'], cols: ['id', 'user_id', 'category_id', 'period', 'limit_cents', 'currency', 'created_at', 'updated_at'], order: 'created_at' },
+  { name: 'account_balances', pk: ['account_id', 'currency'], cols: ['account_id', 'user_id', 'currency', 'balance_cents', 'updated_at'], order: 'account_id' },
+  { name: 'user_currency_settings', pk: ['user_id'], cols: ['user_id', 'default_currency', 'symbol_map_json', 'manual_rates_json', 'auto_fx_enabled', 'updated_at'], order: 'user_id' },
   { name: 'ai_usage_periods', pk: ['period_key', 'user_id'], cols: ['period_key', 'user_id', 'primary_used', 'fallback_used', 'last_model', 'updated_at'], order: 'updated_at' },
   { name: 'ai_usage_daily', pk: ['date_utc', 'user_id'], cols: ['date_utc', 'user_id', 'used_requests', 'updated_at'], order: 'date_utc' },
 ];
 const STORAGE_TYPES = ['r2', 'webdav', 'nas_sftp', 'ios_photo_id', 'external_url'];
+const IMPORT_DEFAULTS = {
+  accounts: { is_multicurrency: 0, autopay_enabled: 0, autopay_mode: 'full', interest_enabled: 0, interest_compounding: 'monthly' },
+  transactions: { to_account_id: null, to_amount_cents: null, to_currency: null, fx_source: null, exchange_rate_date: null, exchange_rate_provider: null },
+};
 
 const PROFILE_COLS = 'id, email, display_name, auth_provider, default_currency, timezone, created_at, updated_at';
 
@@ -167,18 +176,35 @@ async function importLedger(env, user, ledger) {
 
   const stmts = [];
   const tableOf = [];
+  const skipped = { transactions: 0, receipts: 0 };
+  const idempotencyIds = new Map();
+  const incoming = (ledger.transactions || []).filter((r) => r && typeof r.idempotency_key === 'string' && r.idempotency_key);
+  for (let i = 0; i < incoming.length; i += 50) {
+    const keys = [...new Set(incoming.slice(i, i + 50).map((r) => r.idempotency_key))];
+    if (!keys.length) continue;
+    const { results } = await env.DB.prepare(
+      `SELECT idempotency_key, id FROM transactions WHERE user_id = ? AND idempotency_key IN (${keys.map(() => '?').join(',')})`
+    ).bind(user.id, ...keys).all();
+    for (const row of results) idempotencyIds.set(row.idempotency_key, row.id);
+  }
   for (const t of LEDGER_TABLES) {
     const sql = upsertSql(t);
     for (const r of ledger[t.name] || []) {
       if (!r || typeof r !== 'object' || Array.isArray(r)) throw new HttpError(400, `${t.name}: invalid row`);
       if (t.name === 'receipts' && (!STORAGE_TYPES.includes(r.storage_type) ||
           (r.storage_type === 'r2' && !(typeof r.storage_key === 'string' && r.storage_key.startsWith(`${user.id}/`))))) {
+        skipped.receipts++;
         continue; // R2 objects of other users are never importable
+      }
+      if (t.name === 'transactions' && r.idempotency_key) {
+        const priorId = idempotencyIds.get(r.idempotency_key);
+        if (priorId && priorId !== r.id) { skipped.transactions++; continue; }
+        idempotencyIds.set(r.idempotency_key, r.id);
       }
       const vals = t.cols.map((c) => {
         if (c === 'user_id') return user.id;
         const v = r[c];
-        if (v === undefined || v === null) return null;
+        if (v === undefined || v === null) return IMPORT_DEFAULTS[t.name]?.[c] ?? null;
         if (typeof v === 'object') throw new HttpError(400, `${t.name}.${c}: nested values are not allowed`);
         return typeof v === 'boolean' ? (v ? 1 : 0) : v;
       });
@@ -201,7 +227,41 @@ async function importLedger(env, user, ledger) {
     console.log(JSON.stringify({ level: 'warn', msg: 'import failed', err: String(e && e.message).slice(0, 200) }));
     throw new HttpError(400, 'Import failed: data violates schema constraints (rows imported before the failure are kept; re-importing is safe)');
   }
-  return counts;
+  return { ...counts, skipped };
+}
+
+async function importSpreadsheetBatch(env, user, rows) {
+  if (!Array.isArray(rows) || rows.length < 1 || rows.length > MAX_SPREADSHEET_BATCH) {
+    throw new HttpError(400, `transactions must contain 1-${MAX_SPREADSHEET_BATCH} rows`);
+  }
+  const result = { imported: 0, duplicates: 0, errors: [] };
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[index];
+    const rowNumber = Number.isInteger(row?.row_number) ? row.row_number : index + 1;
+    try {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) throw new HttpError(400, 'invalid transaction row');
+      const input = applyBody(baseInput(user), row, user);
+      input.merchant = input.merchant || str(row.category_label, 120) || (input.kind === 'income' ? '导入收入' : input.kind === 'transfer' ? '账户转账' : '导入支出');
+      input.description = input.description || null;
+      input.source = 'import';
+      input.idempotency_key = str(row.idempotency_key, 200);
+      if (!input.idempotency_key) throw new HttpError(400, 'missing import idempotency key');
+      if (input.currency !== user.default_currency && (row.exchange_rate === undefined || row.exchange_rate === null || row.exchange_rate === '')) {
+        const fx = await getRate(env, user, input.currency, user.default_currency);
+        if (fx.source === 'fallback') throw new HttpError(400, `无法取得 ${input.currency}→${user.default_currency} 汇率，请补充汇率后重试`);
+        input.exchange_rate = fx.rate;
+        input.fx_source = fx.source === 'manual' ? 'manual' : 'auto';
+        input.exchange_rate_date = fx.rate_date;
+        input.exchange_rate_provider = fx.source;
+      }
+      const created = await createTransaction(env, user, input);
+      if (created.duplicate) result.duplicates++;
+      else result.imported++;
+    } catch (error) {
+      result.errors.push({ row_number: rowNumber, error: error instanceof HttpError ? error.message : '该行未能导入' });
+    }
+  }
+  return result;
 }
 
 async function restoreProfile(env, user, p) {
@@ -209,6 +269,10 @@ async function restoreProfile(env, user, p) {
   const name = str(p.display_name, 120);
   const cur = typeof p.default_currency === 'string' && isCurrencyCode(p.default_currency.toUpperCase()) ? p.default_currency.toUpperCase() : null;
   const tz = typeof p.timezone === 'string' && validTz(p.timezone) ? p.timezone : null;
+  if (cur && cur !== user.default_currency) {
+    const tx = await env.DB.prepare('SELECT 1 FROM transactions WHERE user_id = ? LIMIT 1').bind(user.id).first();
+    if (tx) throw new HttpError(409, 'default_currency cannot change after transactions exist; historical base amounts use the current currency');
+  }
   await env.DB.prepare(
     'UPDATE users SET display_name = COALESCE(?, display_name), default_currency = COALESCE(?, default_currency), timezone = COALESCE(?, timezone), updated_at = ? WHERE id = ?'
   ).bind(name || null, cur, tz, nowIso(), user.id).run();
@@ -218,16 +282,97 @@ async function restoreProfile(env, user, p) {
 const fileHeaders = (name) => ({ 'Content-Disposition': `attachment; filename="${name}"` });
 const today = () => new Date().toISOString().slice(0, 10);
 
+async function currencySettingsRoute(ctx) {
+  const { request, env, user } = ctx;
+  const method = request.method;
+  if (method === 'GET') return json({ settings: await loadCurrencySettings(env, user), symbol_presets: DEFAULT_SYMBOL_MAP });
+  if (method !== 'PUT') return errorResponse(405, 'Use GET or PUT');
+  const body = await readJson(request);
+  const current = await loadCurrencySettings(env, user);
+  const currency = body.default_currency === undefined ? user.default_currency : String(body.default_currency).toUpperCase();
+  if (!isCurrencyCode(currency)) throw new HttpError(400, 'default_currency must be a 3-letter ISO code');
+  if (currency !== user.default_currency) {
+    const used = await env.DB.prepare('SELECT 1 FROM transactions WHERE user_id = ? LIMIT 1').bind(user.id).first();
+    if (used) throw new HttpError(409, 'default_currency cannot change after transactions exist; historical base amounts use the current currency');
+  }
+  let symbolMap = current.symbol_map;
+  if (body.symbol_map !== undefined) {
+    if (!body.symbol_map || typeof body.symbol_map !== 'object' || Array.isArray(body.symbol_map)) throw new HttpError(400, 'symbol_map must be an object');
+    symbolMap = {};
+    for (const [symbol, code] of Object.entries(body.symbol_map)) {
+      if (!symbol || symbol.length > 6 || (code !== null && (typeof code !== 'string' || !isCurrencyCode(code.toUpperCase())))) {
+        throw new HttpError(400, 'symbol_map keys must be 1-6 characters and values must be ISO currency codes');
+      }
+      if (code === null && symbol !== '$') throw new HttpError(400, 'only the $ symbol may follow the default currency');
+      symbolMap[symbol] = code === null ? null : code.toUpperCase();
+    }
+    if (symbolMap.$ === undefined) symbolMap.$ = current.symbol_map.$ === user.default_currency ? null : current.symbol_map.$;
+  }
+  let manualRates = current.manual_rates;
+  if (body.manual_rates !== undefined) {
+    if (!body.manual_rates || typeof body.manual_rates !== 'object' || Array.isArray(body.manual_rates)) throw new HttpError(400, 'manual_rates must be an object');
+    manualRates = {};
+    for (const [pair, value] of Object.entries(body.manual_rates)) {
+      const rate = Number(value);
+      if (!/^[A-Z]{3}:[A-Z]{3}$/.test(pair) || !Number.isFinite(rate) || rate <= 0) throw new HttpError(400, 'manual_rates keys must be FROM:TO and values must be positive numbers');
+      manualRates[pair] = rate;
+    }
+  }
+  let autoFx = current.auto_fx_enabled ? 1 : 0;
+  if (body.auto_fx_enabled !== undefined) {
+    if (typeof body.auto_fx_enabled !== 'boolean') throw new HttpError(400, 'auto_fx_enabled must be boolean');
+    autoFx = body.auto_fx_enabled ? 1 : 0;
+  }
+  const now = nowIso();
+  await env.DB.batch([
+    env.DB.prepare('UPDATE users SET default_currency = ?, updated_at = ? WHERE id = ?').bind(currency, now, user.id),
+    env.DB.prepare(
+      `INSERT INTO user_currency_settings (user_id, default_currency, symbol_map_json, manual_rates_json, auto_fx_enabled, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (user_id) DO UPDATE SET default_currency = excluded.default_currency, symbol_map_json = excluded.symbol_map_json,
+         manual_rates_json = excluded.manual_rates_json, auto_fx_enabled = excluded.auto_fx_enabled, updated_at = excluded.updated_at`
+    ).bind(user.id, currency, JSON.stringify(symbolMap), JSON.stringify(manualRates), autoFx, now),
+  ]);
+  const refreshedUser = { ...user, default_currency: currency };
+  return json({ settings: await loadCurrencySettings(env, refreshedUser), symbol_presets: DEFAULT_SYMBOL_MAP });
+}
+
+async function fxRatesRoute(ctx) {
+  const { env, user, url } = ctx;
+  const base = String(url.searchParams.get('base') || user.default_currency).toUpperCase();
+  if (!isCurrencyCode(base)) throw new HttpError(400, 'base must be a 3-letter ISO code');
+  const symbols = [...new Set(String(url.searchParams.get('symbols') || '').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean))];
+  if (symbols.length > 50 || symbols.some((s) => !isCurrencyCode(s))) throw new HttpError(400, 'symbols must contain up to 50 ISO currency codes');
+  const entries = [];
+  for (const currency of symbols) entries.push([currency, await getRate(env, user, base, currency)]);
+  return json({ base, rates: Object.fromEntries(entries) });
+}
+
 // ---------- Routes ----------
 
 export async function handleSettingsRoutes(ctx) {
   const { request, env, url, user } = ctx;
   const path = url.pathname;
-  const mine = path === '/api/settings/ai' || path === '/api/settings/ai/test' || path === '/api/export/database' ||
-    path === '/api/import/database' || path === '/api/export/personal-vault' || path === '/api/import/personal-vault';
+  const mine = path === '/api/settings/ai' || path === '/api/settings/ai/test' || path === '/api/settings/currency' ||
+    path === '/api/fx/rates' || path === '/api/fx/refresh' || path === '/api/export/database' ||
+    path === '/api/import/database' || path === '/api/import/spreadsheet' || path === '/api/export/personal-vault' || path === '/api/import/personal-vault';
   if (!mine) return null;
-  if (ctx.via === 'token') return errorResponse(403, 'API tokens cannot access settings, keys, or backups');
   const m = request.method;
+
+  if (path === '/api/fx/rates') {
+    if (m !== 'GET') return errorResponse(405, 'Use GET');
+    return fxRatesRoute(ctx);
+  }
+  if (path === '/api/settings/currency' || path === '/api/fx/refresh') {
+    if (ctx.via === 'token') return errorResponse(403, 'API tokens cannot change currency settings or refresh rates');
+    if (path === '/api/settings/currency') return currencySettingsRoute(ctx);
+    if (m !== 'POST') return errorResponse(405, 'Use POST');
+    const body = await readJson(request);
+    const base = String(body.base || user.default_currency).toUpperCase();
+    try { return json(await refreshFxRates(env, base)); }
+    catch { throw new HttpError(503, 'FX provider unavailable'); }
+  }
+  if (ctx.via === 'token') return errorResponse(403, 'API tokens cannot access settings, keys, or backups');
 
   if (path === '/api/settings/ai') {
     if (m === 'GET') return json(await settingsView(env, user));
@@ -254,7 +399,13 @@ export async function handleSettingsRoutes(ctx) {
     if (m !== 'POST') return errorResponse(405, 'Use POST');
     const body = await readJson(request, MAX_IMPORT_BYTES);
     if (body.format !== DB_FORMAT) throw new HttpError(400, `format must be ${DB_FORMAT}`);
+    await restoreProfile(env, user, body.user);
     return json({ ok: true, imported: await importLedger(env, user, body) });
+  }
+  if (path === '/api/import/spreadsheet') {
+    if (m !== 'POST') return errorResponse(405, 'Use POST');
+    const body = await readJson(request);
+    return json(await importSpreadsheetBatch(env, user, body.transactions));
   }
 
   // Pathway 2 — personal vault (secrets, optional encryption)

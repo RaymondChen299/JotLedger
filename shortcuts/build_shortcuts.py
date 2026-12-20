@@ -38,7 +38,6 @@ from typing import Any
 OBJ_REPLACEMENT = "\ufffc"
 CLIENT_VERSION = "4018.0.4"
 MIN_CLIENT_VERSION = 900
-HUBSIGN_URL = "https" + "://hubsign.routinehub.services/sign"
 HUBSIGN_ORIGIN = "https" + "://routinehub.co"
 DEFAULT_EXAMPLE_URL = "https" + "://ledger.example.com"
 
@@ -969,7 +968,7 @@ def sign_remote_server(name: str, xml_bytes: bytes, url: str, api_key: str = "")
     except urllib.error.HTTPError as e:
         raise RuntimeError(
             f"Remote signing server returned HTTP {e.code} ({url}). "
-            "Use --sign local on your iCloud-signed-in Mac or --sign none."
+        "Use --sign local on your iCloud-signed-in Mac or --sign none."
         ) from e
 
     if not signed.startswith(b"AEA1"):
@@ -977,7 +976,7 @@ def sign_remote_server(name: str, xml_bytes: bytes, url: str, api_key: str = "")
         raise RuntimeError(
             f"Remote signing server ({final_url}) did not return an Apple AEA1 container "
             f"(got: {snippet!r}). Note: RoutineHub retired unauthenticated hubsign.routinehub.services "
-            "and now redirects (302) to routinehub.co; use --sign local on macOS or configure a valid "
+            "and now redirects (302) to routinehub.co; use --sign local on macOS or configure a valid custom "
             "SIGNING_SERVER_URL / ROUTINEHUB_API_KEY."
         )
     return signed
@@ -1040,12 +1039,12 @@ def main() -> int:
         "--sign",
         choices=("none", "local", "remote"),
         default="none",
-        help="Signing mode: none (unsigned bplist + sign_on_mac.sh), local (macOS iCloud), or remote (custom/HubSign API)",
+        help="Signing mode: none (unsigned bplist + sign_on_mac.sh), local (macOS iCloud), or remote (custom API)",
     )
     parser.add_argument(
         "--signing-url",
-        default=os.environ.get("SIGNING_SERVER_URL", HUBSIGN_URL),
-        help="Remote signing server URL (for --sign remote)",
+        default=os.environ.get("SIGNING_SERVER_URL", ""),
+        help="Custom remote signing server URL (required for --sign remote)",
     )
     parser.add_argument(
         "--api-key",
@@ -1053,6 +1052,8 @@ def main() -> int:
         help="Optional API key for remote signing server",
     )
     args = parser.parse_args()
+    if args.sign == "remote" and not args.signing_url:
+        parser.error("--sign remote requires --signing-url or SIGNING_SERVER_URL")
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)

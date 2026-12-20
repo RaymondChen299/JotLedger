@@ -16,7 +16,7 @@
 
 在 GitHub 仓库打开 **Actions → Release iOS Shortcuts (Manual) → Run workflow**：
 - `tag`：留空自动生成 `shortcuts-YYYY.MM.DD-<sha>`，也可自定义如 `shortcuts-v1.0.0`。
-- `sign_mode`：默认 `hubsign`（生成 iOS 可直接导入的 Apple AEA1 签名容器；因为不含任何机密，走公共签名服务零风险）。
+- `sign_mode`：默认 `none`（生成未签名文件与 `sign_on_mac.sh`）；也可设为 `remote` 并配置自己的签名服务凭据。公共 HubSign 端点已停止提供签名，不要选择它作为匿名远程服务。
 - 该工作流**不会**在 push 或 merge 时自动触发。
 
 ## 本地构建与 macOS 原生签名
@@ -28,6 +28,6 @@ python3 shortcuts/build_shortcuts.py --out dist/shortcuts --sign none
 # 在已登录 iCloud 的 Mac 上调用 Apple 原生 shortcuts sign 签名
 python3 shortcuts/build_shortcuts.py --out dist/shortcuts --sign local
 
-# 自动模式：优先本机 macOS 签名，不可用时回退 HubSign
-python3 shortcuts/build_shortcuts.py --out dist/shortcuts --sign auto
+# 配置自定义 SIGNING_SERVER_URL（可选 ROUTINEHUB_API_KEY）后使用远程签名服务
+python3 shortcuts/build_shortcuts.py --out dist/shortcuts --sign remote
 ```

@@ -24,7 +24,10 @@ binding = "RECEIPTS_BUCKET"
 bucket_name = "jotledger-receipts"
 
 [vars]
-AUTH_MODE = "single"
+# Production default: per-user Cloudflare Access identity. Entra SSO is also supported.
+AUTH_MODE = "access"
+ACCESS_TEAM_DOMAIN = "your-team.cloudflareaccess.com"
+ACCESS_AUD = "your-access-application-aud-tag"
 DEFAULT_CURRENCY = "CAD"
 DEFAULT_TAX_LABEL = "GST 5%"
 DEFAULT_TIMEZONE = "America/Edmonton"
