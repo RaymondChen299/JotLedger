@@ -217,9 +217,37 @@ Reimbursable expenses are ordinary `confirmed` expenses (the account balance is 
 - `POST /api/reimbursements/confirm` — `{ source?, run_id?, external_refs?, transaction_ids?, confirmation_source: 'auto_callback' | 'manual', confirmed_at?, confirmed_by?, total_reimbursed_cents?, account_id?, currency?, create_offsetting_income?, note? }` (at least one of `run_id` / `external_refs` / `transaction_ids`; selectors combine with AND). A `manual` call may review an `auto_callback` confirmation; an `auto_callback` never downgrades a `manual` one. With `create_offsetting_income: true` and `total_reimbursed_cents > 0`, one income transaction keyed `reimb_income:<run_id>` is created (retries never double-credit).
 - `GET /api/transactions?reimbursement_status=&reimbursement_run_id=` filters; `/api/ingest` optionally accepts `reimbursable` and `reimbursement_*` fields; `jotledger-db-v1` backups include the new columns.
 
+
+## MCP endpoint (`POST /api/mcp`)
+
+A stateless Streamable-HTTP MCP endpoint (JSON-RPC 2.0, `application/json` responses) behind the same `/api/*` auth and `user_id` isolation. Use a per-user API token (`jgz_...`, created in Settings); add the Service Token headers if Cloudflare Access fronts the Worker. `GET` / `DELETE` return `405` (`Allow: POST`). AI settings, token management and vault export/import are **not** exposed.
+
+```bash
+curl -sS https://your-domain.example.com/api/mcp \
+  -H "Authorization: Bearer jgz_your-token-here" \
+  -H "CF-Access-Client-Id: your-client-id.access" \
+  -H "CF-Access-Client-Secret: your-client-secret-here" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ingest_transaction","arguments":{"merchant":"Cafe","amount":"12.50","auto_save":true,"idempotency_key":"demo-1"}}}'
+```
+
+Tools: `get_monthly_summary`, `list_transactions` (never returns `raw_input`), `list_accounts_and_categories`, `ingest_transaction` (**`auto_save` defaults to false: draft only**; with `merchant` + `amount` Gemini is not called), `create_transfer`. Business errors come back as tool results with `isError: true` (HTTP 200).
+
+## Vault encryption happens in the browser
+
+The passphrase is never sent to the Worker: export fetches the plaintext vault from `POST /api/export/vault` and encrypts it locally with `public/vault-crypto.js` (Web Crypto, PBKDF2-SHA256 310,000 iterations + AES-256-GCM); encrypted files are decrypted in the browser before `POST /api/import/vault`. Worker-side PBKDF2 is capped at 100,000 iterations (anything higher returns 400) to avoid CPU-limit errors (1102). The envelope format is unchanged, so existing encrypted vault files still import.
+
+## Isolated smoke tests
+
+```bash
+bash scripts/run-smoke.sh
+```
+
+Creates an ephemeral local D1/R2 under `mktemp -d /tmp/jotledger-smoke-XXXXXX` (`--local --persist-to`, `wrangler.toml`; never live resources), applies migrations 0001-0005, boots a local `wrangler dev`, runs `scripts/smoke-test.mjs` (MCP, vault crypto, transfers, idempotency) and cleans up. Requires a global `wrangler`, Node 20+, `python3` and `curl`.
+
 ## API overview
 
-`/api/transactions` (including transfers / reward credits) · `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/identifiers` · `/api/accounts/:id/rewards` · `/api/reward-accounts` · `/api/reward-events` · `/api/category-groups` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `POST /api/reimbursements/import` · `POST /api/reimbursements/confirm` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`.
+`/api/transactions` (including transfers / reward credits) · `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/identifiers` · `/api/accounts/:id/rewards` · `/api/reward-accounts` · `/api/reward-events` · `/api/category-groups` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `POST /api/reimbursements/import` · `POST /api/reimbursements/confirm` · `POST /api/mcp` · `POST /api/export/vault` · `POST /api/import/vault` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`.
 
 ## Privacy & security
 

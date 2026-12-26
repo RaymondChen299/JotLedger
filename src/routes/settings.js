@@ -4,7 +4,7 @@
 //                                                      POST /api/export/personal-vault · POST /api/import/personal-vault
 // All of these reject Bearer API tokens (Shortcut tokens must never read/modify keys or export data).
 import { json, errorResponse, HttpError, readJson, nowIso, str, isCurrencyCode } from '../utils.js';
-import { sealApiKey, openApiKey, maskApiKey, encryptVault, decryptVault, VAULT_FORMAT } from '../crypto.js';
+import { sealApiKey, openApiKey, maskApiKey, decryptVault, VAULT_FORMAT, MAX_WORKER_PBKDF2_ITERATIONS } from '../crypto.js';
 import { loadAiSettings, effectiveSettings, resolveActiveKey, getAiUsage, testGeminiConnection, aiDailyMax, DEFAULT_FALLBACK_MODEL } from '../ai.js';
 import { DEFAULT_SYMBOL_MAP, loadCurrencySettings, getRate, refreshFxRates } from '../fx.js';
 import { applyBody, baseInput, createTransaction } from './transactions.js';
@@ -494,12 +494,16 @@ async function fxRatesRoute(ctx) {
 
 // ---------- Routes ----------
 
+const VAULT_EXPORT_PATHS = new Set(['/api/export/vault', '/api/export/personal-vault']);
+const VAULT_IMPORT_PATHS = new Set(['/api/import/vault', '/api/import/personal-vault']);
+const VAULT_PATHS = new Set([...VAULT_EXPORT_PATHS, ...VAULT_IMPORT_PATHS]);
+
 export async function handleSettingsRoutes(ctx) {
   const { request, env, url, user } = ctx;
   const path = url.pathname;
   const mine = path === '/api/settings/ai' || path === '/api/settings/ai/test' || path === '/api/settings/currency' ||
     path === '/api/fx/rates' || path === '/api/fx/refresh' || path === '/api/export/database' ||
-    path === '/api/import/database' || path === '/api/import/spreadsheet' || path === '/api/export/personal-vault' || path === '/api/import/personal-vault';
+    path === '/api/import/database' || path === '/api/import/spreadsheet' || VAULT_PATHS.has(path);
   if (!mine) return null;
   const m = request.method;
 
@@ -558,11 +562,13 @@ export async function handleSettingsRoutes(ctx) {
   }
 
   // Pathway 2 — personal vault (secrets, optional encryption)
-  if (path === '/api/export/personal-vault') {
+  if (VAULT_EXPORT_PATHS.has(path)) {
     if (m !== 'POST') return errorResponse(405, 'Use POST');
     const body = await readJson(request);
-    const passphrase = typeof body.passphrase === 'string' ? body.passphrase : '';
-    if (passphrase && passphrase.length < 8) throw new HttpError(400, 'passphrase must be at least 8 characters');
+    // The Worker only ever returns the plaintext vault over TLS; encryption happens in the browser (public/vault-crypto.js).
+    if (typeof body.passphrase === 'string' && body.passphrase) {
+      throw new HttpError(400, 'Do not send the passphrase to the server: fetch the plaintext vault and encrypt it in the browser');
+    }
     const row = await loadAiSettings(env, user.id);
     const eff = effectiveSettings(env, row);
     const profile = await env.DB.prepare(`SELECT ${PROFILE_COLS} FROM users WHERE id = ?`).bind(user.id).first();
@@ -601,12 +607,10 @@ export async function handleSettingsRoutes(ctx) {
     data.categories = categories.results;
     if (body.include_ledger === true) data.ledger = await exportLedger(env, user.id);
     const payload = { exported_at: nowIso(), data };
-    const vault = passphrase
-      ? await encryptVault(payload, passphrase)
-      : { format: VAULT_FORMAT, encrypted: false, ...payload };
+    const vault = { format: VAULT_FORMAT, encrypted: false, ...payload };
     return json(vault, 200, fileHeaders(`jotledger-vault-${today()}.json`));
   }
-  if (path === '/api/import/personal-vault') {
+  if (VAULT_IMPORT_PATHS.has(path)) {
     if (m !== 'POST') return errorResponse(405, 'Use POST');
     const body = await readJson(request, MAX_IMPORT_BYTES);
     const vault = body.vault;
@@ -614,7 +618,10 @@ export async function handleSettingsRoutes(ctx) {
     let data;
     if (vault.encrypted === true) {
       const pass = typeof body.passphrase === 'string' ? body.passphrase : '';
-      if (!pass) throw new HttpError(400, 'This vault is encrypted: passphrase required');
+      const iterations = Number(vault.iterations);
+      if (!Number.isInteger(iterations) || iterations > MAX_WORKER_PBKDF2_ITERATIONS || !pass) {
+        throw new HttpError(400, `Encrypted vaults must be decrypted in the browser (server PBKDF2 is capped at ${MAX_WORKER_PBKDF2_ITERATIONS} iterations); post the decrypted ${VAULT_FORMAT} JSON instead`);
+      }
       try {
         data = (await decryptVault(vault, pass)).data;
       } catch {

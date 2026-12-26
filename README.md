@@ -217,9 +217,37 @@ GitHub 下载的 `.shortcut` 文件在 iPhone“文件”中可能不会自动�
 - `POST /api/reimbursements/confirm` — `{ source?, run_id?, external_refs?, transaction_ids?, confirmation_source: 'auto_callback' | 'manual', confirmed_at?, confirmed_by?, total_reimbursed_cents?, account_id?, currency?, create_offsetting_income?, note? }`（`run_id` / `external_refs` / `transaction_ids` 至少一项，多个选择器取交集）。`manual` 可复核 `auto_callback` 确认；`auto_callback` 不会降级已有的 `manual` 确认。`create_offsetting_income: true` 且 `total_reimbursed_cents > 0` 时创建一笔幂等键为 `reimb_income:<run_id>` 的收入，重试不会重复入账。
 - `GET /api/transactions?reimbursement_status=&reimbursement_run_id=` 过滤；`/api/ingest` 可选透传 `reimbursable` 与 `reimbursement_*`；`jotledger-db-v1` 备份包含新列。
 
+
+## MCP 接入（`POST /api/mcp`）
+
+无状态 Streamable HTTP MCP（JSON-RPC 2.0，返回 `application/json`），沿用 `/api/*` 的认证与 `user_id` 隔离。使用每用户 API Token（`jgz_…`，在设置页生成）；若前置了 Cloudflare Access，另加 Service Token 头。`GET` / `DELETE` 返回 `405`（`Allow: POST`）。**不暴露** AI 设置、Token 管理、保险库导入导出。
+
+```bash
+curl -sS https://your-domain.example.com/api/mcp \
+  -H "Authorization: Bearer jgz_your-token-here" \
+  -H "CF-Access-Client-Id: your-client-id.access" \
+  -H "CF-Access-Client-Secret: your-client-secret-here" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ingest_transaction","arguments":{"merchant":"Cafe","amount":"12.50","auto_save":true,"idempotency_key":"demo-1"}}}'
+```
+
+工具：`get_monthly_summary`、`list_transactions`（不返回 `raw_input`）、`list_accounts_and_categories`、`ingest_transaction`（**`auto_save` 默认 false，仅返回草稿**；给出 `merchant` + `amount` 时不调用 Gemini）、`create_transfer`。业务错误以 `isError: true` 的工具结果返回（HTTP 200）。
+
+## 保险库加密在浏览器端完成
+
+密码短语不会发送给 Worker：导出时网页从 `POST /api/export/vault` 取明文保险库，再用 `public/vault-crypto.js`（Web Crypto，PBKDF2-SHA256 310,000 次 + AES-256-GCM）本地加密；导入加密文件时同样在浏览器解密后再提交 `POST /api/import/vault`。Worker 端 PBKDF2 上限为 100,000 次，超过返回 400，避免 CPU 超限（1102）。信封格式与旧版相同，既有加密文件可直接导入。
+
+## 隔离冒烟测试
+
+```bash
+bash scripts/run-smoke.sh
+```
+
+在 `mktemp -d /tmp/jotledger-smoke-XXXXXX` 中创建临时本地 D1 / R2（`--local --persist-to`，使用 `wrangler.toml`，从不触碰线上资源），应用 0001–0005，启动本地 `wrangler dev`，运行 `scripts/smoke-test.mjs`（MCP、保险库加密、转账、幂等等），结束后自动清理。需要全局 `wrangler`、Node 20+、`python3`、`curl`。
+
 ## API 速览
 
-`/api/transactions`（含 transfer / reward_credit）· `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/identifiers` · `/api/accounts/:id/rewards` · `/api/reward-accounts` · `/api/reward-events` · `/api/category-groups` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `POST /api/reimbursements/import` · `POST /api/reimbursements/confirm` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`。
+`/api/transactions`（含 transfer / reward_credit）· `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/identifiers` · `/api/accounts/:id/rewards` · `/api/reward-accounts` · `/api/reward-events` · `/api/category-groups` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `POST /api/reimbursements/import` · `POST /api/reimbursements/confirm` · `POST /api/mcp` · `POST /api/export/vault` · `POST /api/import/vault` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`。
 
 ## 隐私与安全
 

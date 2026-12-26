@@ -1875,14 +1875,30 @@ async function aiSettingsCards(view) {
       h('button', { class: 'btn secondary', text: '导出保险库', onclick: () => guard(async () => {
         const p = pass.value;
         if (!p && !confirm('未设置密码：文件将以明文保存你的 API Key。确定继续？')) return;
-        await downloadFrom('/api/export/personal-vault', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ passphrase: p, include_ledger: withLedger.checked }),
-        }, 'jotledger-vault.json');
+        if (p && p.length < 8) throw new Error('保险库密码至少 8 位');
+        // The passphrase never leaves the browser: fetch the plaintext vault over TLS, then encrypt locally.
+        const vault = await api('/api/export/vault', { method: 'POST', body: { include_ledger: withLedger.checked } });
+        let out = vault;
+        if (p) {
+          if (!window.JotVault) throw new Error('加密模块未加载，请刷新页面后重试');
+          out = await window.JotVault.encryptVaultClient({ exported_at: vault.exported_at, data: vault.data }, p);
+        }
+        const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(out)], { type: 'application/json' })), download: `jotledger-vault-${new Date().toISOString().slice(0, 10)}.json` });
+        document.body.append(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
         toast(p ? '已加密导出' : '已明文导出，请妥善保管');
       }) }),
-      h('button', { class: 'btn secondary', text: '导入恢复', onclick: () => pickJsonFile(async (obj) => {
-        const preview = await api('/api/import/personal-vault', { method: 'POST', body: { vault: obj, passphrase: pass.value, preview: true } });
+      h('button', { class: 'btn secondary', text: '导入恢复', onclick: () => pickJsonFile(async (picked) => {
+        let obj = picked;
+        if (picked && picked.encrypted === true) {
+          if (!pass.value) throw new Error('该保险库已加密，请先填写保险库密码');
+          if (!window.JotVault) throw new Error('加密模块未加载，请刷新页面后重试');
+          try {
+            const payload = await window.JotVault.decryptVaultClient(picked, pass.value);
+            obj = { format: picked.format, encrypted: false, exported_at: payload.exported_at, data: payload.data };
+          } catch { throw new Error('保险库密码错误或文件已损坏'); }
+        }
+        const preview = await api('/api/import/vault', { method: 'POST', body: { vault: obj, preview: true } });
         const mappingBox = h('div', {});
         const controls = new Map();
         if (preview.accounts.length) {
@@ -1901,7 +1917,7 @@ async function aiSettingsCards(view) {
           h('button', { class: 'btn block', text: '确认恢复保险库', onclick: () => guard(async () => {
             if (!confirm('导入将恢复 AI 设置（含 Key）、个人资料、账户定义及可选账本数据。继续？')) return;
             const account_map = Object.fromEntries([...controls].map(([id, control]) => [id, control.value]));
-            const result = await api('/api/import/personal-vault', { method: 'POST', body: { vault: obj, passphrase: pass.value, account_map } });
+            const result = await api('/api/import/vault', { method: 'POST', body: { vault: obj, account_map } });
             toast(`保险库已恢复 · 账户 ${result.restored.accounts || result.restored.ledger?.accounts || 0}`); closeDrawer(); render();
           }) })));
       }) }))));

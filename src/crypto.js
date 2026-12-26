@@ -4,7 +4,9 @@ import { bytesToBase64, base64ToBytes } from './utils.js';
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 export const VAULT_FORMAT = 'jotledger-vault-v1';
-export const VAULT_ITERATIONS = 310000;
+export const VAULT_ITERATIONS = 310000; // produced/consumed by the browser (public/vault-crypto.js)
+// Worker-side PBKDF2 is capped far below the browser value: more iterations risk Workers CPU limit (error 1102).
+export const MAX_WORKER_PBKDF2_ITERATIONS = 100000;
 
 async function keyFromSecret(secret) {
   const raw = await crypto.subtle.digest('SHA-256', enc.encode(String(secret)));
@@ -33,23 +35,11 @@ async function passphraseKey(passphrase, salt, iterations) {
     base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 }
 
-/** PBKDF2-SHA256 (310k) -> AES-256-GCM envelope. */
-export async function encryptVault(obj, passphrase) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await passphraseKey(passphrase, salt, VAULT_ITERATIONS);
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify(obj)));
-  return {
-    format: VAULT_FORMAT, encrypted: true, kdf: 'PBKDF2-SHA256', iterations: VAULT_ITERATIONS,
-    salt_b64: bytesToBase64(salt), iv_b64: bytesToBase64(iv), ciphertext_b64: bytesToBase64(new Uint8Array(ct)),
-  };
-}
-
-/** Throws on wrong passphrase / tampered data. */
+/** Legacy low-iteration decrypt only. Vaults at 310k iterations must be decrypted in the browser. */
 export async function decryptVault(envelope, passphrase) {
   if (!envelope || envelope.format !== VAULT_FORMAT || envelope.encrypted !== true) throw new Error('Not an encrypted vault');
   const iterations = Number(envelope.iterations);
-  if (!Number.isInteger(iterations) || iterations < 100000 || iterations > 2000000) throw new Error('Bad iterations');
+  if (!Number.isInteger(iterations) || iterations < 1000 || iterations > MAX_WORKER_PBKDF2_ITERATIONS) throw new Error('Bad iterations');
   const key = await passphraseKey(passphrase, base64ToBytes(envelope.salt_b64), iterations);
   const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: base64ToBytes(envelope.iv_b64) }, key, base64ToBytes(envelope.ciphertext_b64));
   return JSON.parse(dec.decode(pt));

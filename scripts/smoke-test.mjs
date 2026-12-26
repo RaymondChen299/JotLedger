@@ -1,0 +1,142 @@
+// Smoke tests against an ISOLATED local wrangler dev instance (see scripts/run-smoke.sh). Zero dependencies.
+import { readFileSync } from 'node:fs';
+
+const BASE = process.env.SMOKE_BASE;
+if (!BASE || !/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(BASE)) throw new Error('SMOKE_BASE must be a local dev URL');
+let failed = 0;
+const ok = (cond, msg) => { console.log(`${cond ? 'PASS' : 'FAIL'} ${msg}`); if (!cond) failed++; };
+
+async function http(path, { method = 'GET', body, token, raw } = {}) {
+  const headers = { Origin: BASE };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(BASE + path, { method, headers, body: body === undefined ? undefined : (raw ? body : JSON.stringify(body)) });
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
+  return { status: res.status, data, text, headers: res.headers };
+}
+
+let rpcId = 1;
+async function rpc(token, method, params) {
+  return http('/api/mcp', { method: 'POST', token, body: { jsonrpc: '2.0', id: rpcId++, method, params } });
+}
+async function tool(token, name, args = {}) {
+  const r = await rpc(token, 'tools/call', { name, arguments: args });
+  const result = r.data && r.data.result;
+  let payload = null;
+  if (result && result.content && result.content[0]) { try { payload = JSON.parse(result.content[0].text); } catch { payload = result.content[0].text; } }
+  return { http: r.status, isError: result ? result.isError : null, payload, text: result ? result.content?.[0]?.text : r.text };
+}
+
+// ---- setup (browser-session style, single-user mode) ----
+const checking = (await http('/api/accounts', { method: 'POST', body: { name: 'Smoke Checking', type: 'checking', balance: '1000.00' } })).data.account;
+const savings = (await http('/api/accounts', { method: 'POST', body: { name: 'Smoke Savings', type: 'savings', balance: '500.00' } })).data.account;
+const T = (await http('/api/tokens', { method: 'POST', body: { name: 'smoke' } })).data.token;
+ok(!!T && T.startsWith('jgz_'), 'setup: accounts and API token created');
+const balance = async (id) => (await http('/api/accounts')).data.accounts.find((a) => a.id === id).balance_cents;
+const txCount = async () => (await http('/api/transactions?limit=1')).data.total;
+
+// 1. HTTP semantics
+ok((await http('/api/mcp', { method: 'POST', token: 'jgz_invalid', body: { jsonrpc: '2.0', id: 1, method: 'ping' } })).status === 401, '1) invalid bearer POST /api/mcp -> 401');
+for (const m of ['GET', 'DELETE']) {
+  const r = await http('/api/mcp', { method: m, token: T });
+  ok(r.status === 405 && r.headers.get('allow') === 'POST', `1) ${m} /api/mcp -> 405 with Allow: POST`);
+}
+
+// 2. protocol
+let r = await rpc(T, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '0' } });
+ok(r.status === 200 && r.data.result.protocolVersion === '2025-06-18' && r.data.result.serverInfo.name === 'jotledger' && r.data.result.capabilities.tools, '2) initialize echoes protocolVersion');
+r = await rpc(T, 'initialize', {});
+ok(r.data.result.protocolVersion === '2025-03-26', '2) initialize default protocolVersion');
+r = await http('/api/mcp', { method: 'POST', token: T, body: { jsonrpc: '2.0', method: 'notifications/initialized' } });
+ok(r.status === 202 && r.text === '', '2) notifications/initialized -> 202 empty');
+r = await rpc(T, 'ping');
+ok(r.status === 200 && Object.keys(r.data.result).length === 0, '2) ping -> {}');
+r = await rpc(T, 'tools/list');
+const names = (r.data.result.tools || []).map((t) => t.name).sort();
+ok(JSON.stringify(names) === JSON.stringify(['create_transfer', 'get_monthly_summary', 'ingest_transaction', 'list_accounts_and_categories', 'list_transactions']), '2) tools/list has the 5 tools');
+ok(r.data.result.tools.every((t) => t.inputSchema && t.inputSchema.type === 'object' && t.inputSchema.properties), '2) every tool has an inputSchema');
+ok(!JSON.stringify(r.data.result.tools).match(/settings\/ai|vault|api_tokens/i), '2) no settings/vault/token tools exposed');
+r = await rpc(T, 'tools/call', { name: 'nope', arguments: {} });
+ok(r.status === 200 && r.data.error, '2) unknown tool -> JSON-RPC error');
+
+// 3. accounts & categories
+let t = await tool(T, 'list_accounts_and_categories');
+ok(!t.isError && t.payload.accounts.some((a) => a.id === checking.id) && t.payload.categories.length > 0 && Array.isArray(t.payload.reward_accounts) && Array.isArray(t.payload.category_groups), '3) list_accounts_and_categories');
+const foodish = t.payload.categories.find((c) => c.kind === 'expense');
+
+// 4. ingest draft vs save
+const before = await balance(checking.id);
+const n0 = await txCount();
+const usage0 = JSON.stringify((await http('/api/ai/usage')).data);
+t = await tool(T, 'ingest_transaction', { merchant: 'Draft Cafe', amount: '12.34', account_id: checking.id });
+ok(!t.isError && t.payload.draft && t.payload.saved === false, '4) ingest without auto_save returns draft');
+ok(await balance(checking.id) === before && await txCount() === n0, '4) draft did not write or change balance');
+t = await tool(T, 'ingest_transaction', { merchant: 'Draft Cafe', amount: '12.34', account_id: checking.id, auto_save: false });
+ok(!t.isError && t.payload.draft && await txCount() === n0, '4) auto_save:false stays draft');
+const args = { merchant: 'Saved Cafe', amount: '20.00', account_id: checking.id, category_id: foodish.id, text: 'secret raw note', idempotency_key: 'smoke-ingest-1', auto_save: true };
+t = await tool(T, 'ingest_transaction', args);
+ok(!t.isError && t.payload.saved === true && t.payload.duplicate === false && t.payload.ai_used === false, '4) auto_save:true saves without Gemini');
+ok(await balance(checking.id) === before - 2000, '4) balance deducted once');
+t = await tool(T, 'ingest_transaction', args);
+ok(!t.isError && t.payload.duplicate === true && await balance(checking.id) === before - 2000 && await txCount() === n0 + 1, '4) replay idempotent');
+ok(JSON.stringify((await http('/api/ai/usage')).data) === usage0, '4) AI usage unchanged (Gemini skipped)');
+t = await tool(T, 'ingest_transaction', { auto_save: true });
+ok(t.http === 200 && t.isError === true, '4) validation error -> isError tool result (HTTP 200)');
+t = await tool(T, 'ingest_transaction', { merchant: 'X', amount: '1.00', account_id: 'not-mine', auto_save: true });
+ok(t.http === 200 && t.isError === true, '4) bad account_id -> isError tool result');
+
+// 5. transfer
+const sBefore = await balance(savings.id);
+const cBefore = await balance(checking.id);
+t = await tool(T, 'create_transfer', { account_id: checking.id, to_account_id: savings.id, amount: '100.00', idempotency_key: 'smoke-xfer-1' });
+ok(!t.isError && t.payload.transaction.kind === 'transfer', '5) create_transfer');
+ok(await balance(checking.id) === cBefore - 10000 && await balance(savings.id) === sBefore + 10000, '5) both balances updated atomically');
+t = await tool(T, 'create_transfer', { account_id: checking.id, to_account_id: savings.id, amount: '100.00', idempotency_key: 'smoke-xfer-1' });
+ok(t.payload.duplicate === true && await balance(checking.id) === cBefore - 10000, '5) transfer replay idempotent');
+t = await tool(T, 'create_transfer', { account_id: checking.id, amount: '1.00' });
+ok(t.isError === true, '5) missing to_account_id -> isError');
+
+// 6. list + summary
+t = await tool(T, 'list_transactions', { limit: 100 });
+ok(!t.isError && t.payload.transactions.length >= 2 && !t.text.includes('raw_input') && !t.text.includes('secret raw note'), '6) list_transactions omits raw_input');
+t = await tool(T, 'list_transactions', { kind: 'transfer', status: 'confirmed', limit: 5 });
+ok(!t.isError && t.payload.transactions.length === 1 && t.payload.transactions[0].kind === 'transfer', '6) list_transactions kind/status filters');
+t = await tool(T, 'list_transactions', { limit: 500 });
+ok(t.isError === true, '6) limit > 100 rejected');
+t = await tool(T, 'get_monthly_summary');
+ok(!t.isError && t.payload.expense_cents >= 2000 && Array.isArray(t.payload.by_category) && Array.isArray(t.payload.budgets) && t.payload.transfer_count === 1, '6) get_monthly_summary');
+
+// 7. vault crypto + plaintext-over-TLS flow
+const src = readFileSync(new URL('../public/vault-crypto.js', import.meta.url), 'utf8');
+const V = await import(`data:text/javascript;base64,${Buffer.from(src).toString('base64')}`);
+const payload = { exported_at: new Date().toISOString(), data: { hello: 'wörld', n: 1 } };
+const env1 = await V.encryptVaultClient(payload, 'correct horse battery');
+ok(env1.format === 'jotledger-vault-v1' && env1.encrypted === true && env1.kdf === 'PBKDF2-SHA256' && env1.iterations === 310000 && env1.salt_b64 && env1.iv_b64 && env1.ciphertext_b64, '7) envelope format (310000 PBKDF2 iterations)');
+ok(JSON.stringify(await V.decryptVaultClient(env1, 'correct horse battery')) === JSON.stringify(payload), '7) encrypt -> decrypt round trip');
+let wrong = false;
+try { await V.decryptVaultClient(env1, 'wrong passphrase!'); } catch { wrong = true; }
+ok(wrong, '7) wrong passphrase fails');
+
+r = await http('/api/export/vault', { method: 'POST', body: { include_ledger: false } });
+ok(r.status === 200 && r.data.format === 'jotledger-vault-v1' && r.data.encrypted === false && r.data.data, '7) /api/export/vault returns plaintext vault');
+ok((await http('/api/export/vault', { method: 'POST', body: { passphrase: 'abcdefgh1' } })).status === 400, '7) export refuses a passphrase (never sent to Worker)');
+ok((await http('/api/export/vault', { method: 'POST', token: T, body: {} })).status === 403, '7) vault export refuses API token');
+const vaultEnc = await V.encryptVaultClient({ exported_at: r.data.exported_at, data: r.data.data }, 'correct horse battery');
+const back = await V.decryptVaultClient(vaultEnc, 'correct horse battery');
+const plainVault = { format: 'jotledger-vault-v1', encrypted: false, exported_at: back.exported_at, data: back.data };
+r = await http('/api/import/vault', { method: 'POST', body: { vault: plainVault, preview: true } });
+ok(r.status === 200 && r.data.preview === true, '7) /api/import/vault preview (decrypted in browser)');
+r = await http('/api/import/vault', { method: 'POST', body: { vault: plainVault } });
+ok(r.status === 200 && r.data.ok !== false, '7) /api/import/vault restore');
+// Worker must refuse heavy PBKDF2 (error 1102 protection), incl. a 2,000,000-iteration hostile payload.
+for (const iterations of [310000, 2000000]) {
+  const t0 = Date.now();
+  r = await http('/api/import/vault', { method: 'POST', body: { vault: { ...vaultEnc, iterations }, passphrase: 'correct horse battery' } });
+  ok(r.status === 400 && /browser/i.test(r.data.error) && Date.now() - t0 < 3000, `7) Worker rejects ${iterations} server-side PBKDF2 iterations (400, fast)`);
+}
+ok((await http('/api/import/personal-vault', { method: 'POST', body: { vault: plainVault, preview: true } })).status === 200, '7) legacy /api/*/personal-vault alias still works');
+
+console.log(failed ? `\n${failed} FAILED` : '\nALL SMOKE TESTS PASSED');
+process.exit(failed ? 1 : 0);

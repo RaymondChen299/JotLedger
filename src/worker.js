@@ -8,6 +8,7 @@ import { handleAccountRoutes, processDueCreditAutopay, processDueSavingsInterest
 import { handleSettingsRoutes } from './routes/settings.js';
 import { handleRecurringRoutes, processDueRecurringRules } from './routes/recurring.js';
 import { handleRewardRoutes } from './routes/rewards.js';
+import { handleMcpRoutes } from './routes/mcp.js';
 import { handleReimbursementRoutes } from './routes/reimbursements.js';
 
 const ROUTES = [
@@ -15,6 +16,7 @@ const ROUTES = [
   handleSettingsRoutes,
   handleRewardRoutes,
   handleReimbursementRoutes,
+  handleMcpRoutes,
   handleIngestRoutes,
   handleTransactionRoutes,
   handleAccountRoutes,

@@ -272,7 +272,7 @@ export async function createTransaction(env, user, rawInput, { receipts = [], re
     }
     if (draft.to_account_id) {
       const to = await loadAccount(env, user.id, draft.to_account_id);
-      if (to && rawInput.to_currency === undefined) draft.to_currency = to.is_multicurrency ? draft.currency : to.currency;
+      if (to && (rawInput.to_currency === undefined || rawInput.to_currency === null)) draft.to_currency = to.is_multicurrency ? draft.currency : to.currency;
     }
     const currencySettings = await loadCurrencySettings(env, user);
     const hasManualPair = !!(currencySettings.manual_rates[`${draft.currency}:${draft.to_currency}`] || currencySettings.manual_rates[`${draft.to_currency}:${draft.currency}`]);
@@ -504,6 +504,11 @@ function buildFilters(url, user) {
     if (!KINDS.includes(p.get('kind'))) throw new HttpError(400, 'kind must be expense, income, transfer, or reward_credit');
     where.push('t.kind = ?');
     args.push(p.get('kind'));
+  }
+  if (p.get('status')) {
+    if (!STATUSES.includes(p.get('status'))) throw new HttpError(400, 'status must be confirmed or pending');
+    where.push('t.status = ?');
+    args.push(p.get('status'));
   }
   const rs = p.get('reimbursement_status');
   if (rs) {
