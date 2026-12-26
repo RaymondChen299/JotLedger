@@ -90,6 +90,53 @@ async function api(path, { method = 'GET', body, form } = {}) {
   return data;
 }
 
+// ---------- offline queue ----------
+const OQ = () => window.OfflineQueue;
+let queueBanner = null;
+let flushTimer = null;
+function refreshQueueBanner() {
+  const n = OQ() ? OQ().listOfflineQueue().length : 0;
+  if (queueBanner) { queueBanner.remove(); queueBanner = null; }
+  if (!n) return;
+  queueBanner = h('div', { class: 'offline-pill' }, h('span', { text: `离线队列 ${n} 条` }),
+    h('button', { text: '立即同步', onclick: () => flushQueue(true) }));
+  document.body.append(queueBanner);
+}
+async function flushQueue(manual = false) {
+  if (!OQ() || !OQ().listOfflineQueue().length || !S.me || !S.me.authenticated) return;
+  if (!navigator.onLine) { if (manual) toast('当前离线，恢复网络后会自动同步'); return; }
+  const r = await OQ().flushOfflineQueue(async (item) => {
+    const res = await api(item.endpoint, { method: 'POST', body: item.body });
+    return { duplicate: !!(res && res.duplicate) };
+  });
+  refreshQueueBanner();
+  if (r.sent || r.skipped || r.failed) {
+    toast(`离线记录已同步 ${r.sent + r.skipped} 条${r.failed ? `，${r.failed} 条因数据无效被丢弃` : ''}`);
+    if (r.sent) render();
+  } else if (manual && r.remaining) toast('同步未完成，稍后重试');
+}
+function scheduleFlush() { clearTimeout(flushTimer); flushTimer = setTimeout(() => flushQueue(false), 1500); }
+window.addEventListener('online', scheduleFlush);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleFlush(); });
+/** POST that falls back to the offline queue when the network is unavailable. Returns null when queued. */
+async function postOrQueue(endpoint, body, label) {
+  const queue = () => {
+    OQ().enqueueOfflineItem({ endpoint, body, label, idempotency_key: body.idempotency_key });
+    S.idem = null;
+    refreshQueueBanner();
+    toast('已加入离线队列，恢复网络后自动同步');
+    render();
+    return null;
+  };
+  if (OQ() && !navigator.onLine) return queue();
+  try {
+    return await api(endpoint, { method: 'POST', body });
+  } catch (e) {
+    if (OQ() && e.status === 0) return queue();
+    throw e;
+  }
+}
+
 function curCode() { return (S.me && S.me.user && S.me.user.default_currency) || 'CAD'; }
 function money(cents, cur) {
   const c = cur || curCode();
@@ -479,7 +526,7 @@ function modeText(body) {
   body.append(h('div', { class: 'card' }, ta, extras.el,
     submitButton('智能识别并记账', async () => {
       if (!ta.value.trim()) throw new Error('请输入内容');
-      return api('/api/ingest', { method: 'POST', body: { text: ta.value.trim(), source: 'pwa_text', idempotency_key: S.idem, ...extras.values() } });
+      return postOrQueue('/api/ingest', { text: ta.value.trim(), source: 'pwa_text', idempotency_key: S.idem, ...extras.values() }, ta.value.trim().slice(0, 30));
     }, out)), out);
 }
 
@@ -589,9 +636,9 @@ function modeManual(body) {
       if (amount.value.trim()) payload.amount = amount.value.trim();
       if (v.receipt_ref_type || v.receipt_ref_value) {
         // Receipt refs are only handled by /api/ingest; use it for the manual mode too.
-        return api('/api/ingest', { method: 'POST', body: payload });
+        return postOrQueue('/api/ingest', payload, payload.merchant);
       }
-      const r = await api('/api/transactions', { method: 'POST', body: payload });
+      const r = await postOrQueue('/api/transactions', payload, payload.merchant);
       return r;
     }, out)), out);
 }
@@ -1195,6 +1242,8 @@ async function viewSettings(view) {
     me.auth_mode === 'entra'
       ? h('div', { class: 'btnrow' }, h('button', { class: 'btn secondary', text: '退出登录', onclick: async () => {
         await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+        OQ()?.setQueueUser(null);
+        refreshQueueBanner();
         showLogin({ auth_mode: 'entra', login_url: '/api/auth/login' });
       } }))
       : null,
@@ -1229,6 +1278,7 @@ async function viewSettings(view) {
       } }));
   }) }), reveal);
   view.append(tokBox);
+  view.append(dangerCard());
   view.append(h('p', { class: 'small muted', text: '记个账 JotLedger · 金额以整数分存储 · 数据仅属于你自己' }));
 }
 
@@ -1923,6 +1973,24 @@ async function aiSettingsCards(view) {
       }) }))));
 }
 
+function dangerCard() {
+  const confirmInput = h('input', { placeholder: '输入 DELETE_MY_DATA 以确认', autocomplete: 'off', autocapitalize: 'characters' });
+  const withAi = h('input', { type: 'checkbox' });
+  const reseed = h('input', { type: 'checkbox', checked: true });
+  return h('div', { class: 'card danger-zone' }, h('h2', { text: '危险区：清空账户数据' }),
+    h('p', { class: 'small muted', text: '永久删除你的全部账户、交易、小票（含 R2 文件）、分类、预算、周期规则与奖励数据，且无法撤销。建议先导出备份。' }),
+    field('确认口令', confirmInput),
+    h('label', { class: 'row small', style: 'margin-bottom:8px' }, withAi, h('span', { text: '同时清除 AI 设置与 AI 用量（含已保存的 Key）' })),
+    h('label', { class: 'row small', style: 'margin-bottom:8px' }, reseed, h('span', { text: '清空后重新创建默认分类与默认账户' })),
+    h('button', { class: 'btn danger block', text: '永久删除我的数据', onclick: () => guard(async () => {
+      if (confirmInput.value.trim() !== 'DELETE_MY_DATA') throw new Error('请先输入 DELETE_MY_DATA 确认');
+      if (!confirm('最后确认：所有账本数据将被永久删除。继续？')) return;
+      await api('/api/settings/wipe', { method: 'POST', body: { confirm: 'DELETE_MY_DATA', include_ai_settings: withAi.checked, reseed_defaults: reseed.checked } });
+      OQ()?.clearOfflineQueue(); refreshQueueBanner();
+      toast('数据已清空'); render();
+    }) }));
+}
+
 function row(k, v) {
   return h('div', { class: 'row between', style: 'margin-bottom:6px' }, h('span', { class: 'muted', text: k }), h('span', { class: 'ellipsis', text: v || '-' }));
 }
@@ -1938,10 +2006,15 @@ async function boot() {
     return;
   }
   if (!S.me.authenticated) {
+    OQ()?.setQueueUser(null);
+    refreshQueueBanner();
     if (S.me.auth_mode === 'entra' && S.me.login_url) startEntraLogin(S.me.login_url);
     else showLogin(S.me);
     return;
   }
+  OQ()?.setQueueUser(S.me.user?.id || null);
+  refreshQueueBanner();
+  scheduleFlush();
   const initial = (location.hash || '').replace('#/', '');
   go(TITLES[initial] ? initial : 'overview');
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
@@ -1956,6 +2029,8 @@ async function revalidateSession() {
     const state = await api('/api/auth/me');
     if (state.authenticated) {
       S.me = state;
+      OQ()?.setQueueUser(S.me.user?.id || null);
+      refreshQueueBanner();
       sessionStorage.removeItem('jotledger.reauth');
     }
   } catch (e) {

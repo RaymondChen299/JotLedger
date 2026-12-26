@@ -7,6 +7,7 @@ import { json, errorResponse, HttpError, readJson, nowIso, str, isCurrencyCode }
 import { sealApiKey, openApiKey, maskApiKey, decryptVault, VAULT_FORMAT, MAX_WORKER_PBKDF2_ITERATIONS } from '../crypto.js';
 import { loadAiSettings, effectiveSettings, resolveActiveKey, getAiUsage, testGeminiConnection, aiDailyMax, DEFAULT_FALLBACK_MODEL } from '../ai.js';
 import { DEFAULT_SYMBOL_MAP, loadCurrencySettings, getRate, refreshFxRates } from '../fx.js';
+import { seedUserDefaults } from '../utils.js';
 import { applyBody, baseInput, createTransaction } from './transactions.js';
 
 const DB_FORMAT = 'jotledger-db-v1';
@@ -492,6 +493,31 @@ async function fxRatesRoute(ctx) {
   return json({ base, rates: Object.fromEntries(entries) });
 }
 
+// ---------- Account data wipe ----------
+
+const WIPE_TABLES = ['receipts', 'reward_events', 'transaction_items', 'transactions', 'recurring_rules', 'budgets', 'account_balances',
+  'account_identifiers', 'card_reward_settings', 'accounts', 'categories', 'category_groups', 'reward_accounts', 'user_currency_settings'];
+const WIPE_AI_TABLES = ['user_ai_settings', 'ai_usage_periods', 'ai_usage_daily'];
+
+async function wipeUserData(env, user, includeAi, reseed) {
+  const { results: r2 } = await env.DB.prepare("SELECT storage_type, storage_key FROM receipts WHERE user_id = ? AND storage_type = 'r2'").bind(user.id).all();
+  const tables = includeAi ? [...WIPE_TABLES, ...WIPE_AI_TABLES] : WIPE_TABLES;
+  await env.DB.batch(tables.map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(user.id)));
+  let r2Deleted = 0;
+  try {
+    const keys = r2.map((r) => r.storage_key).filter((k) => typeof k === 'string' && k.startsWith(`${user.id}/`));
+    if (env.RECEIPTS_BUCKET && keys.length) {
+      for (let i = 0; i < keys.length; i += 1000) {
+        const chunk = keys.slice(i, i + 1000);
+        await env.RECEIPTS_BUCKET.delete(chunk); // best effort; D1 rows are already gone
+        r2Deleted += chunk.length;
+      }
+    }
+  } catch { /* best effort */ }
+  if (reseed) await seedUserDefaults(env, user.id, user.default_currency);
+  return { ok: true, wiped: tables, r2_objects_deleted: r2Deleted, ai_settings_wiped: includeAi, reseeded: reseed };
+}
+
 // ---------- Routes ----------
 
 const VAULT_EXPORT_PATHS = new Set(['/api/export/vault', '/api/export/personal-vault']);
@@ -503,10 +529,17 @@ export async function handleSettingsRoutes(ctx) {
   const path = url.pathname;
   const mine = path === '/api/settings/ai' || path === '/api/settings/ai/test' || path === '/api/settings/currency' ||
     path === '/api/fx/rates' || path === '/api/fx/refresh' || path === '/api/export/database' ||
-    path === '/api/import/database' || path === '/api/import/spreadsheet' || VAULT_PATHS.has(path);
+    path === '/api/import/database' || path === '/api/import/spreadsheet' || path === '/api/settings/wipe' || VAULT_PATHS.has(path);
   if (!mine) return null;
   const m = request.method;
 
+  if (path === '/api/settings/wipe') {
+    if (m !== 'POST') return errorResponse(405, 'Use POST');
+    if (ctx.via === 'token') return errorResponse(403, 'API tokens cannot wipe account data');
+    const body = await readJson(request);
+    if (body.confirm !== 'DELETE_MY_DATA') throw new HttpError(400, 'confirm must be "DELETE_MY_DATA"');
+    return json(await wipeUserData(env, user, body.include_ai_settings === true, body.reseed_defaults === true));
+  }
   if (path === '/api/fx/rates') {
     if (m !== 'GET') return errorResponse(405, 'Use GET');
     return fxRatesRoute(ctx);

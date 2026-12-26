@@ -138,5 +138,68 @@ for (const iterations of [310000, 2000000]) {
 }
 ok((await http('/api/import/personal-vault', { method: 'POST', body: { vault: plainVault, preview: true } })).status === 200, '7) legacy /api/*/personal-vault alias still works');
 
+// 8. offline queue (public/offline-queue.js)
+const OQ = await import(`data:text/javascript;base64,${Buffer.from(readFileSync(new URL('../public/offline-queue.js', import.meta.url), 'utf8')).toString('base64')}`);
+const mem = new Map();
+OQ.setQueueStorage({ getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)), removeItem: (k) => mem.delete(k) });
+OQ.setQueueUser('user-a');
+const q1 = OQ.enqueueOfflineItem({ endpoint: '/api/ingest', body: { text: 'coffee 3.00', api_token: 'jgz_leak', Authorization: 'x', meta: { nested_secret: 's3cr3t' } }, label: 'coffee' });
+ok(q1.item.idempotency_key.startsWith('offline:') && !q1.duplicate, '8) enqueue auto-generates offline:<uuid> key');
+ok(!/jgz_leak|Authorization|s3cr3t/.test(mem.get(`${OQ.QUEUE_KEY}:user-a`)), '8) top-level and nested secrets stripped from stored queue');
+OQ.setQueueUser('user-b');
+ok(OQ.listOfflineQueue().length === 0, '8) queue isolated per user_id');
+OQ.setQueueUser('user-a');
+ok(OQ.enqueueOfflineItem({ endpoint: '/api/ingest', body: { text: 'dup' }, idempotency_key: q1.item.idempotency_key }).duplicate === true && OQ.listOfflineQueue().length === 1, '8) dedup by idempotency_key');
+let badEndpoint = false;
+try { OQ.enqueueOfflineItem({ endpoint: '/api/tokens', body: {} }); } catch { badEndpoint = true; }
+ok(badEndpoint, '8) disallowed endpoint rejected');
+let badArrayBody = false;
+try { OQ.enqueueOfflineItem({ endpoint: '/api/ingest', body: ['nope'] }); } catch { badArrayBody = true; }
+ok(badArrayBody, '8) array body rejected');
+OQ.enqueueOfflineItem({ endpoint: '/api/transactions', body: { kind: 'expense', merchant: 'Queued', amount: '4.00', account_id: checking.id }, idempotency_key: 'smoke-offline-2' });
+let fl = await OQ.flushOfflineQueue(async () => { throw Object.assign(new Error('net'), { status: 0 }); });
+ok(fl.sent === 0 && fl.remaining === 2, '8) transient (network) failure keeps items queued');
+for (const code of [401, 408, 429, 503]) {
+  fl = await OQ.flushOfflineQueue(async () => { throw Object.assign(new Error(`http ${code}`), { status: code }); });
+  ok(fl.remaining === 2, `8) ${code} keeps items queued`);
+}
+const oqBefore = await balance(checking.id);
+fl = await OQ.flushOfflineQueue(async (item) => {
+  const res = await http(item.endpoint, { method: 'POST', body: item.body });
+  if (res.status >= 400) throw Object.assign(new Error(res.text), { status: res.status });
+  return { duplicate: !!res.data.duplicate };
+});
+ok(fl.sent === 2 && fl.remaining === 0 && OQ.listOfflineQueue().length === 0, '8) success removes items');
+ok(await balance(checking.id) === oqBefore - 400, '8) replayed once (queued transactions item applied)');
+OQ.enqueueOfflineItem({ endpoint: '/api/transactions', body: { kind: 'expense', merchant: 'Queued', amount: '4.00', account_id: checking.id }, idempotency_key: 'smoke-offline-2' });
+OQ.enqueueOfflineItem({ endpoint: '/api/transactions', body: { kind: 'bogus', merchant: 'Bad', amount: '1.00' }, idempotency_key: 'smoke-offline-bad' });
+fl = await OQ.flushOfflineQueue(async (item) => {
+  const res = await http(item.endpoint, { method: 'POST', body: item.body });
+  if (res.status >= 400) throw Object.assign(new Error(res.text), { status: res.status });
+  return { duplicate: !!res.data.duplicate };
+});
+ok(fl.skipped === 1 && fl.failed === 1 && fl.remaining === 0, '8) duplicate counted skipped, 4xx dropped as failed');
+ok(await balance(checking.id) === oqBefore - 400, '8) duplicate replay did not double-deduct');
+for (let i = 0; i < 50; i++) OQ.enqueueOfflineItem({ endpoint: '/api/ingest', body: { text: `x${i}` } });
+let full = false;
+try { OQ.enqueueOfflineItem({ endpoint: '/api/ingest', body: { text: 'overflow' } }); } catch { full = true; }
+ok(full && OQ.listOfflineQueue().length === 50, '8) queue capped at 50');
+OQ.clearOfflineQueue();
+ok(OQ.listOfflineQueue().length === 0, '8) clearOfflineQueue');
+
+// 9. account data wipe (last: destructive, ephemeral DB only)
+ok((await http('/api/settings/wipe', { method: 'POST', token: T, body: { confirm: 'DELETE_MY_DATA' } })).status === 403, '9) wipe refuses API token (403)');
+ok((await http('/api/settings/wipe', { method: 'POST', body: {} })).status === 400, '9) wipe without confirm -> 400');
+ok((await http('/api/settings/wipe', { method: 'POST', body: { confirm: 'yes' } })).status === 400, '9) wipe with wrong confirm -> 400');
+ok((await txCount()) > 0, '9) data exists before wipe');
+r = await http('/api/settings/wipe', { method: 'POST', body: { confirm: 'DELETE_MY_DATA', include_ai_settings: true } });
+ok(r.status === 200 && r.data.ok === true, '9) wipe with DELETE_MY_DATA -> 200');
+ok((await http('/api/accounts')).data.accounts.length === 0, '9) accounts emptied');
+t = await tool(T, 'list_transactions', {});
+ok(!t.isError && t.payload.total === 0 && t.payload.transactions.length === 0, '9) list_transactions emptied (token still valid)');
+ok((await http('/api/categories')).data.categories.length === 0, '9) categories emptied');
+r = await http('/api/settings/wipe', { method: 'POST', body: { confirm: 'DELETE_MY_DATA', reseed_defaults: true } });
+ok(r.status === 200 && (await http('/api/accounts')).data.accounts.length === 1, '9) reseed_defaults recreates default account');
+
 console.log(failed ? `\n${failed} FAILED` : '\nALL SMOKE TESTS PASSED');
 process.exit(failed ? 1 : 0);

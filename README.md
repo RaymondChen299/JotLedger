@@ -245,9 +245,15 @@ bash scripts/run-smoke.sh
 
 在 `mktemp -d /tmp/jotledger-smoke-XXXXXX` 中创建临时本地 D1 / R2（`--local --persist-to`，使用 `wrangler.toml`，从不触碰线上资源），应用 0001–0005，启动本地 `wrangler dev`，运行 `scripts/smoke-test.mjs`（MCP、保险库加密、转账、幂等等），结束后自动清理。需要全局 `wrangler`、Node 20+、`python3`、`curl`。
 
+
+## 离线队列与一键清空
+
+- **离线队列**：离线或网络失败时，文本 / 手动记账会存入本机 `localStorage`（`jotledger_offline_queue_v1`，最多 50 条，不保存任何 Token / 密钥），页面顶部显示「立即同步」；联网、回到前台或启动时自动按幂等键重放（重复视为成功，4xx 无效数据丢弃，网络 / 5xx 保留）。拍照 / 语音上传不进队列。
+- **一键清空**：设置页「危险区」调用 `POST /api/settings/wipe`，仅限浏览器会话（API Token 返回 403），必须提交 `{"confirm":"DELETE_MY_DATA"}`（否则 400）。会删除当前用户的账户、交易、小票（含 R2 文件）、分类、预算、周期规则、奖励与币种设置；`include_ai_settings: true` 才清除 AI 设置与用量，`reseed_defaults: true` 重建默认分类与账户。账号与 API Token 本身保留。
+
 ## API 速览
 
-`/api/transactions`（含 transfer / reward_credit）· `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/identifiers` · `/api/accounts/:id/rewards` · `/api/reward-accounts` · `/api/reward-events` · `/api/category-groups` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `POST /api/reimbursements/import` · `POST /api/reimbursements/confirm` · `POST /api/mcp` · `POST /api/export/vault` · `POST /api/import/vault` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`。
+`/api/transactions`（含 transfer / reward_credit）· `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/identifiers` · `/api/accounts/:id/rewards` · `/api/reward-accounts` · `/api/reward-events` · `/api/category-groups` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `POST /api/reimbursements/import` · `POST /api/reimbursements/confirm` · `POST /api/mcp` · `POST /api/settings/wipe` · `POST /api/export/vault` · `POST /api/import/vault` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`。
 
 ## 隐私与安全
 

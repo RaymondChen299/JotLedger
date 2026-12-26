@@ -164,3 +164,7 @@ details.more > summary { cursor: pointer; color: var(--primary); font-size: 14px
 #login h2 { margin: 0; font-size: 28px; }
 .itemrow { display: grid; grid-template-columns: 1fr 64px 84px 32px; gap: 6px; margin-bottom: 6px; }
 .itemrow button { border: 0; background: none; color: var(--expense); font-size: 18px; cursor: pointer; }
+
+.offline-pill { position: fixed; top: calc(env(safe-area-inset-top, 0px) + 8px); left: 50%; transform: translateX(-50%); z-index: 50; display: flex; align-items: center; gap: 8px; padding: 6px 10px 6px 14px; border-radius: 18px; background: #d98a00; color: #fff; font-size: 13px; box-shadow: 0 2px 8px rgba(0,0,0,.25); }
+.offline-pill button { background: #fff; color: #8a5a00; border: 0; border-radius: 12px; padding: 4px 10px; font-size: 13px; }
+.danger-zone { border: 1px solid #d33; }

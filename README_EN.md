@@ -245,9 +245,15 @@ bash scripts/run-smoke.sh
 
 Creates an ephemeral local D1/R2 under `mktemp -d /tmp/jotledger-smoke-XXXXXX` (`--local --persist-to`, `wrangler.toml`; never live resources), applies migrations 0001-0005, boots a local `wrangler dev`, runs `scripts/smoke-test.mjs` (MCP, vault crypto, transfers, idempotency) and cleans up. Requires a global `wrangler`, Node 20+, `python3` and `curl`.
 
+
+## Offline queue and one-click wipe
+
+- **Offline queue**: when offline or the network fails, text / manual entries are stored in `localStorage` (`jotledger_offline_queue_v1`, max 50 items, never any token or secret). A "Sync now" pill appears and the queue auto-replays by idempotency key on reconnect, app resume and boot (duplicates count as success, invalid 4xx items are dropped, network / 5xx items stay queued). Photo / voice uploads are not queued.
+- **One-click wipe**: Settings → Danger Zone calls `POST /api/settings/wipe`. Browser session only (API tokens get 403) and it requires `{"confirm":"DELETE_MY_DATA"}` (otherwise 400). It deletes the current user's accounts, transactions, receipts (including R2 objects), categories, budgets, recurring rules, rewards and currency settings; AI settings/usage are wiped only with `include_ai_settings: true`, and `reseed_defaults: true` recreates default categories and account. The user record and API tokens remain.
+
 ## API overview
 
-`/api/transactions` (including transfers / reward credits) · `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/identifiers` · `/api/accounts/:id/rewards` · `/api/reward-accounts` · `/api/reward-events` · `/api/category-groups` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `POST /api/reimbursements/import` · `POST /api/reimbursements/confirm` · `POST /api/mcp` · `POST /api/export/vault` · `POST /api/import/vault` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`.
+`/api/transactions` (including transfers / reward credits) · `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/identifiers` · `/api/accounts/:id/rewards` · `/api/reward-accounts` · `/api/reward-events` · `/api/category-groups` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `POST /api/reimbursements/import` · `POST /api/reimbursements/confirm` · `POST /api/mcp` · `POST /api/settings/wipe` · `POST /api/export/vault` · `POST /api/import/vault` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`.
 
 ## Privacy & security
 
