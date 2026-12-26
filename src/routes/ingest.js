@@ -291,6 +291,7 @@ async function ingest(ctx) {
     ai_confidence: parsed && (aiUsed || amountFromParser) ? P.confidence : null,
     status: 'confirmed',
     items: lineItems,
+    ...reimbursementFields(f),
   };
 
   // Not enough to build a record?
@@ -370,6 +371,23 @@ async function ingest(ctx) {
     await deleteReceiptObjects(env, receipts);
     throw e;
   }
+}
+
+const REIMB_STATUSES = ['pending', 'submitted', 'reimbursed'];
+
+/** Optional reimbursement pass-through; absent fields leave ingest behavior unchanged. */
+function reimbursementFields(f) {
+  const status = str(f.reimbursement_status, 20);
+  if (status && !REIMB_STATUSES.includes(status)) throw new HttpError(400, 'reimbursement_status must be pending, submitted, or reimbursed');
+  const flagged = f.reimbursable === true || f.reimbursable === 1 || f.reimbursable === '1' || String(f.reimbursable).toLowerCase() === 'true';
+  if (!flagged && !status) return {};
+  return {
+    reimbursable: 1,
+    reimbursement_status: status || 'pending',
+    reimbursement_source: str(f.reimbursement_source, 60),
+    reimbursement_run_id: str(f.reimbursement_run_id, 120),
+    reimbursement_external_ref: str(f.reimbursement_external_ref, 200),
+  };
 }
 
 function safeJson(s) {

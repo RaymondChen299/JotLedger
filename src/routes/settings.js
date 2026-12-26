@@ -28,7 +28,7 @@ const LEDGER_TABLES = [
   { name: 'account_identifiers', pk: ['id'], cols: ['id', 'user_id', 'account_id', 'kind', 'brand', 'last4', 'label', 'created_at'], order: 'created_at' },
   { name: 'reward_accounts', pk: ['id'], cols: ['id', 'user_id', 'name', 'reward_type', 'unit_name', 'initial_units', 'notes', 'archived', 'created_at', 'updated_at'], order: 'created_at' },
   { name: 'card_reward_settings', pk: ['user_id', 'account_id'], cols: ['user_id', 'account_id', 'reward_type', 'cashback_bps', 'points_per_currency', 'reward_account_id', 'settlement_frequency', 'settlement_threshold_cents', 'cash_destination', 'destination_account_id', 'updated_at'], order: 'updated_at' },
-  { name: 'transactions', pk: ['id'], cols: ['id', 'user_id', 'kind', 'merchant', 'description', 'amount_cents', 'currency', 'exchange_rate', 'base_amount_cents', 'subtotal_cents', 'tax_cents', 'tax_label', 'tip_cents', 'discount_cents', 'account_id', 'category_id', 'payment_method', 'occurred_at', 'source', 'idempotency_key', 'tags_json', 'raw_input', 'ai_confidence', 'status', 'created_at', 'updated_at', 'to_account_id', 'to_amount_cents', 'to_currency', 'fx_source', 'exchange_rate_date', 'exchange_rate_provider'], order: 'occurred_at' },
+  { name: 'transactions', pk: ['id'], cols: ['id', 'user_id', 'kind', 'merchant', 'description', 'amount_cents', 'currency', 'exchange_rate', 'base_amount_cents', 'subtotal_cents', 'tax_cents', 'tax_label', 'tip_cents', 'discount_cents', 'account_id', 'category_id', 'payment_method', 'occurred_at', 'source', 'idempotency_key', 'tags_json', 'raw_input', 'ai_confidence', 'status', 'created_at', 'updated_at', 'to_account_id', 'to_amount_cents', 'to_currency', 'fx_source', 'exchange_rate_date', 'exchange_rate_provider', 'reimbursable', 'reimbursement_status', 'reimbursement_source', 'reimbursement_run_id', 'reimbursement_external_ref', 'reimbursement_confirmation_source', 'reimbursement_confirmed_at', 'reimbursement_confirmed_by', 'reimbursement_note'], order: 'occurred_at' },
   { name: 'transaction_items', pk: ['id'], cols: ['id', 'transaction_id', 'user_id', 'name', 'quantity', 'unit_price_cents', 'total_cents', 'category_hint'], order: 'id' },
   { name: 'receipts', pk: ['id'], cols: ['id', 'transaction_id', 'user_id', 'storage_type', 'storage_key', 'mime_type', 'size_bytes', 'original_filename', 'ocr_json', 'created_at'], order: 'created_at' },
   { name: 'recurring_rules', pk: ['id'], cols: ['id', 'user_id', 'name', 'kind', 'merchant', 'amount_cents', 'currency', 'account_id', 'category_id', 'schedule_type', 'day_of_month', 'day_of_week', 'interval_days', 'next_run_date', 'last_run_date', 'auto_post', 'enabled', 'notes', 'created_at', 'updated_at'], order: 'created_at' },
@@ -46,7 +46,7 @@ const IMPORT_DEFAULTS = {
   reward_accounts: { initial_units: 0, archived: 0 },
   card_reward_settings: { reward_type: 'none', settlement_frequency: 'statement', cash_destination: 'statement_credit' },
   reward_events: { status: 'posted' },
-  transactions: { to_account_id: null, to_amount_cents: null, to_currency: null, fx_source: null, exchange_rate_date: null, exchange_rate_provider: null },
+  transactions: { to_account_id: null, to_amount_cents: null, to_currency: null, fx_source: null, exchange_rate_date: null, exchange_rate_provider: null, reimbursable: 0 },
 };
 
 const PROFILE_COLS = 'id, email, display_name, auth_provider, default_currency, timezone, created_at, updated_at';
@@ -190,6 +190,15 @@ async function importLedger(env, user, ledger, accountMap = {}) {
   const skipped = { transactions: 0, receipts: 0 };
   const idempotencyIds = new Map();
   const incoming = (ledger.transactions || []).filter((r) => r && typeof r.idempotency_key === 'string' && r.idempotency_key);
+  const reimbRefIds = new Map();
+  const reimbIncoming = (ledger.transactions || []).filter((r) => r && typeof r.reimbursement_external_ref === 'string' && r.reimbursement_external_ref);
+  for (let i = 0; i < reimbIncoming.length; i += 50) {
+    const refs = [...new Set(reimbIncoming.slice(i, i + 50).map((r) => r.reimbursement_external_ref))];
+    const { results } = await env.DB.prepare(
+      `SELECT reimbursement_external_ref AS ref, id FROM transactions WHERE user_id = ? AND reimbursement_external_ref IN (${refs.map(() => '?').join(',')})`
+    ).bind(user.id, ...refs).all();
+    for (const row of results) reimbRefIds.set(row.ref, row.id);
+  }
   for (let i = 0; i < incoming.length; i += 50) {
     const keys = [...new Set(incoming.slice(i, i + 50).map((r) => r.idempotency_key))];
     if (!keys.length) continue;
@@ -211,6 +220,11 @@ async function importLedger(env, user, ledger, accountMap = {}) {
         const priorId = idempotencyIds.get(r.idempotency_key);
         if (priorId && priorId !== r.id) { skipped.transactions++; continue; }
         idempotencyIds.set(r.idempotency_key, r.id);
+      }
+      if (t.name === 'transactions' && typeof r.reimbursement_external_ref === 'string' && r.reimbursement_external_ref) {
+        const priorId = reimbRefIds.get(r.reimbursement_external_ref);
+        if (priorId && priorId !== r.id) { skipped.transactions++; continue; }
+        reimbRefIds.set(r.reimbursement_external_ref, r.id);
       }
       const vals = t.cols.map((c) => {
         if (c === 'user_id') return user.id;

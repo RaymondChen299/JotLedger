@@ -90,7 +90,7 @@ src/routes/ingest.js     POST /api/ingest (JSON + multipart)
 src/routes/transactions.js  transactions CRUD / summary / CSV
 src/routes/accounts.js   accounts / categories / budgets
 src/routes/recurring.js  recurring rules + processDueRecurringRules()
-migrations/0001_init.sql through 0004_rewards_categories_identifiers.sql  additive D1 schema
+migrations/0001_init.sql through 0005_reimbursements.sql  additive D1 schema
 public/                  iOS PWA (index.html / app.js / styles.css / sw.js / manifest)
 ```
 
@@ -208,9 +208,18 @@ Actions: **Record Audio** → **Get Contents of URL**, body **Form**: `audio` = 
 
 `text`, `merchant`, `amount`, `currency`, `card`, `account_id`, `category_id`, `occurred_at`, `source`, `idempotency_key`, `subtotal`, `tax`, `tax_label`, `tip`, `discount`, `tags`, `line_items`, `receipt_ref_type`, `receipt_ref_value`, `auto_save` (`false` returns a draft only), plus uploaded files `image` / `audio` / `file`. Both `application/json` and `multipart/form-data` are accepted (in JSON use `image_base64` + `image_mime`). Explicit fields always win over AI-extracted ones.
 
+
+## Reimbursements (route-claim integration)
+
+Reimbursable expenses are ordinary `confirmed` expenses (the account balance is deducted normally); `reimbursement_status` (`pending` / `submitted` / `reimbursed`) is orthogonal to `status`. Schema: `migrations/0005_reimbursements.sql`. Both endpoints accept a per-user `Authorization: Bearer <api_token>` as well as browser sessions.
+
+- `POST /api/reimbursements/import` — `{ source, run_id, items: [{ external_ref, idempotency_key?, occurred_at?, merchant, description?, amount_cents | amount, currency?, category_name | category_id?, account_id?, tags?, receipt_url? }] }` → `{ ok, results: [{ external_ref, transaction_id, duplicate, reimbursement_status }] }`. Idempotent per `(user, external_ref)`; replays never touch balances. `receipt_url` is stored as an `external_url` pointer.
+- `POST /api/reimbursements/confirm` — `{ source?, run_id?, external_refs?, transaction_ids?, confirmation_source: 'auto_callback' | 'manual', confirmed_at?, confirmed_by?, total_reimbursed_cents?, account_id?, currency?, create_offsetting_income?, note? }` (at least one of `run_id` / `external_refs` / `transaction_ids`; selectors combine with AND). A `manual` call may review an `auto_callback` confirmation; an `auto_callback` never downgrades a `manual` one. With `create_offsetting_income: true` and `total_reimbursed_cents > 0`, one income transaction keyed `reimb_income:<run_id>` is created (retries never double-credit).
+- `GET /api/transactions?reimbursement_status=&reimbursement_run_id=` filters; `/api/ingest` optionally accepts `reimbursable` and `reimbursement_*` fields; `jotledger-db-v1` backups include the new columns.
+
 ## API overview
 
-`/api/transactions` (including transfers / reward credits) · `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/identifiers` · `/api/accounts/:id/rewards` · `/api/reward-accounts` · `/api/reward-events` · `/api/category-groups` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`.
+`/api/transactions` (including transfers / reward credits) · `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/identifiers` · `/api/accounts/:id/rewards` · `/api/reward-accounts` · `/api/reward-events` · `/api/category-groups` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `POST /api/reimbursements/import` · `POST /api/reimbursements/confirm` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`.
 
 ## Privacy & security
 

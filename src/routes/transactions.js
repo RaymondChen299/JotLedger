@@ -53,6 +53,7 @@ export function baseInput(user) {
     exchange_rate_date: null, exchange_rate_provider: null,
     account_id: null, category_id: null, payment_method: null, occurred_at: null, source: 'manual',
     idempotency_key: null, tags: [], raw_input: null, ai_confidence: null, status: 'confirmed', items: null,
+    reimbursable: 0, reimbursement_status: null, reimbursement_source: null, reimbursement_run_id: null, reimbursement_external_ref: null,
   };
 }
 
@@ -233,14 +234,17 @@ function txInsertStmt(env, userId, id, i, now) {
     `INSERT INTO transactions (id, user_id, kind, merchant, description, amount_cents, currency, exchange_rate, base_amount_cents,
        subtotal_cents, tax_cents, tax_label, tip_cents, discount_cents, account_id, category_id, payment_method, occurred_at,
        source, idempotency_key, tags_json, raw_input, ai_confidence, status, to_account_id, to_amount_cents, to_currency,
-       fx_source, exchange_rate_date, exchange_rate_provider, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       fx_source, exchange_rate_date, exchange_rate_provider, created_at, updated_at,
+       reimbursable, reimbursement_status, reimbursement_source, reimbursement_run_id, reimbursement_external_ref)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(
     id, userId, i.kind, i.merchant, i.description, i.amount_cents, i.currency, i.exchange_rate, i.base_amount_cents,
     i.subtotal_cents, i.tax_cents, i.tax_label, i.tip_cents, i.discount_cents, i.account_id, i.category_id,
     i.payment_method, i.occurred_at, i.source, i.idempotency_key, JSON.stringify(i.tags || []), i.raw_input,
     i.ai_confidence, i.status, i.to_account_id, i.to_amount_cents, i.to_currency, i.fx_source,
-    i.exchange_rate_date, i.exchange_rate_provider, now, now
+    i.exchange_rate_date, i.exchange_rate_provider, now, now,
+    i.reimbursable ? 1 : 0, i.reimbursable ? i.reimbursement_status || 'pending' : null,
+    i.reimbursement_source ?? null, i.reimbursement_run_id ?? null, i.reimbursement_external_ref ?? null
   );
 }
 
@@ -320,9 +324,11 @@ export async function createTransaction(env, user, rawInput, { receipts = [], re
   try {
     await env.DB.batch(stmts);
   } catch (e) {
-    if (input.idempotency_key && /UNIQUE/i.test(String(e && e.message))) {
-      const ex = await env.DB.prepare('SELECT id FROM transactions WHERE user_id = ? AND idempotency_key = ?')
-        .bind(user.id, input.idempotency_key).first();
+    if (/UNIQUE/i.test(String(e && e.message))) {
+      const ex = await env.DB.prepare(
+        'SELECT id FROM transactions WHERE user_id = ? AND ((? IS NOT NULL AND idempotency_key = ?) OR (? IS NOT NULL AND reimbursement_external_ref = ?))'
+      ).bind(user.id, input.idempotency_key ?? null, input.idempotency_key ?? null,
+        input.reimbursement_external_ref ?? null, input.reimbursement_external_ref ?? null).first();
       if (ex) return { duplicate: true, transaction: await getTransactionFull(env, user.id, ex.id) };
     }
     throw e;
@@ -499,6 +505,13 @@ function buildFilters(url, user) {
     where.push('t.kind = ?');
     args.push(p.get('kind'));
   }
+  const rs = p.get('reimbursement_status');
+  if (rs) {
+    if (!['pending', 'submitted', 'reimbursed'].includes(rs)) throw new HttpError(400, 'reimbursement_status must be pending, submitted, or reimbursed');
+    where.push('t.reimbursement_status = ?');
+    args.push(rs);
+  }
+  if (p.get('reimbursement_run_id')) { where.push('t.reimbursement_run_id = ?'); args.push(p.get('reimbursement_run_id')); }
   const q = (p.get('q') || '').trim().slice(0, 100);
   if (q) {
     where.push("(t.merchant LIKE ? ESCAPE '\\' OR t.description LIKE ? ESCAPE '\\' OR t.tags_json LIKE ? ESCAPE '\\')");

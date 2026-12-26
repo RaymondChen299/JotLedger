@@ -90,7 +90,7 @@ src/routes/ingest.js     POST /api/ingest（JSON + multipart）
 src/routes/transactions.js  账单 CRUD / 汇总 / CSV
 src/routes/accounts.js   账户 / 分类 / 预算
 src/routes/recurring.js  周期规则 + processDueRecurringRules()
-migrations/0001_init.sql 至 0004_rewards_categories_identifiers.sql  增量 D1 结构
+migrations/0001_init.sql 至 0005_reimbursements.sql  增量 D1 结构
 public/                  iOS PWA（index.html / app.js / styles.css / sw.js / manifest）
 ```
 
@@ -208,9 +208,18 @@ GitHub 下载的 `.shortcut` 文件在 iPhone“文件”中可能不会自动�
 
 `text`, `merchant`, `amount`, `currency`, `card`, `account_id`, `category_id`, `occurred_at`, `source`, `idempotency_key`, `subtotal`, `tax`, `tax_label`, `tip`, `discount`, `tags`, `line_items`, `receipt_ref_type`, `receipt_ref_value`, `auto_save`（`false` 仅返回草稿），以及上传文件 `image` / `audio` / `file`。支持 `application/json` 与 `multipart/form-data`（JSON 下可用 `image_base64` + `image_mime`）。显式字段始终优先于 AI 提取结果。
 
+
+## 报销（route-claim 集成）
+
+待报销支出是普通的 `confirmed` 支出（账户余额照常扣减）；`reimbursement_status`（`pending` / `submitted` / `reimbursed`）与 `status` 相互独立。结构见 `migrations/0005_reimbursements.sql`。两个接口既接受每用户 `Authorization: Bearer <api_token>`，也接受浏览器会话。
+
+- `POST /api/reimbursements/import` — `{ source, run_id, items: [{ external_ref, idempotency_key?, occurred_at?, merchant, description?, amount_cents | amount, currency?, category_name | category_id?, account_id?, tags?, receipt_url? }] }` → `{ ok, results: [{ external_ref, transaction_id, duplicate, reimbursement_status }] }`。按 `(用户, external_ref)` 幂等，重放不改余额；`receipt_url` 以 `external_url` 指针保存。
+- `POST /api/reimbursements/confirm` — `{ source?, run_id?, external_refs?, transaction_ids?, confirmation_source: 'auto_callback' | 'manual', confirmed_at?, confirmed_by?, total_reimbursed_cents?, account_id?, currency?, create_offsetting_income?, note? }`（`run_id` / `external_refs` / `transaction_ids` 至少一项，多个选择器取交集）。`manual` 可复核 `auto_callback` 确认；`auto_callback` 不会降级已有的 `manual` 确认。`create_offsetting_income: true` 且 `total_reimbursed_cents > 0` 时创建一笔幂等键为 `reimb_income:<run_id>` 的收入，重试不会重复入账。
+- `GET /api/transactions?reimbursement_status=&reimbursement_run_id=` 过滤；`/api/ingest` 可选透传 `reimbursable` 与 `reimbursement_*`；`jotledger-db-v1` 备份包含新列。
+
 ## API 速览
 
-`/api/transactions`（含 transfer / reward_credit）· `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/identifiers` · `/api/accounts/:id/rewards` · `/api/reward-accounts` · `/api/reward-events` · `/api/category-groups` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`。
+`/api/transactions`（含 transfer / reward_credit）· `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/identifiers` · `/api/accounts/:id/rewards` · `/api/reward-accounts` · `/api/reward-events` · `/api/category-groups` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `POST /api/reimbursements/import` · `POST /api/reimbursements/confirm` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`。
 
 ## 隐私与安全
 

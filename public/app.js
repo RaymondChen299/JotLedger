@@ -299,6 +299,48 @@ function txList(list) {
   for (const t of list) box.append(txRow(t));
   return box;
 }
+function fmtUtc(iso) {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
+}
+function reimbBadge(t) {
+  if (!t.reimbursable) return null;
+  if (t.reimbursement_status === 'pending') return h('span', { class: 'badge reimb-pending', text: '待报销' });
+  if (t.reimbursement_status === 'submitted') return h('span', { class: 'badge reimb-pending', text: '报销中' });
+  if (t.reimbursement_status === 'reimbursed') {
+    return t.reimbursement_confirmation_source === 'manual'
+      ? h('span', { class: 'badge reimb-manual', text: '已报销 · 手动确认' })
+      : h('span', { class: 'badge reimb-auto', text: '已报销 · 自动回调' });
+  }
+  return null;
+}
+async function confirmReimbursement(t, after) {
+  await guard(async () => {
+    await api('/api/reimbursements/confirm', { method: 'POST', body: { confirmation_source: 'manual', transaction_ids: [t.id] } });
+    toast('已记录手动确认');
+    after();
+  });
+}
+function reimbBlock(t) {
+  if (!t.reimbursable) return null;
+  const meta = [];
+  if (t.reimbursement_status === 'reimbursed') {
+    if (t.reimbursement_confirmed_at) meta.push(`确认于 ${fmtUtc(t.reimbursement_confirmed_at)}`);
+    if (t.reimbursement_confirmed_by) meta.push(`确认人 ${t.reimbursement_confirmed_by}`);
+  }
+  if (t.reimbursement_run_id) meta.push(`run_id ${t.reimbursement_run_id}`);
+  if (t.reimbursement_source) meta.push(`来源 ${t.reimbursement_source}`);
+  if (t.reimbursement_external_ref) meta.push(`ref ${t.reimbursement_external_ref}`);
+  const reopen = () => { closeDrawer(); render(); };
+  return h('div', { class: 'card reimb-block' },
+    h('div', {}, reimbBadge(t)),
+    meta.length ? h('div', { class: 'small muted', text: meta.join(' · ') }) : null,
+    t.reimbursement_note ? h('div', { class: 'small muted', text: `备注：${t.reimbursement_note}` }) : null,
+    t.reimbursement_status === 'pending' || t.reimbursement_status === 'submitted'
+      ? h('button', { class: 'btn secondary', text: '手动确认已报销', onclick: () => confirmReimbursement(t, reopen) }) : null,
+    t.reimbursement_status === 'reimbursed' && t.reimbursement_confirmation_source === 'auto_callback'
+      ? h('button', { class: 'btn secondary small', text: '手动复核', onclick: () => confirmReimbursement(t, reopen) }) : null);
+}
 function txRow(t) {
   const sign = t.kind === 'income' || t.kind === 'reward_credit' ? '+' : t.kind === 'transfer' ? '↔' : '-';
   return h('div', { class: 'item', onclick: () => openTxDrawer(t.id) },
@@ -306,6 +348,7 @@ function txRow(t) {
     h('div', { class: 'grow' },
       h('div', { class: 'ellipsis' }, t.merchant,
         t.status === 'pending' ? h('span', { class: 'badge', text: '待确认' }) : null,
+        reimbBadge(t),
         t.receipt_count ? h('span', { class: 'badge gray', text: '📎' }) : null),
       h('div', { class: 'small muted ellipsis', text: [t.occurred_at.slice(5, 16).replace('T', ' '), t.kind === 'transfer' ? `${t.account_name || '账户'} → ${t.to_account_name || '账户'}` : t.category_name, t.kind === 'transfer' && t.to_amount_cents ? `${money(t.to_amount_cents, t.to_currency)}` : null].filter(Boolean).join(' · ') })),
     h('div', { class: `amt ${t.kind === 'income' || t.kind === 'reward_credit' ? 'income' : t.kind === 'transfer' ? '' : 'expense'}`, text: `${sign}${money(t.amount_cents, t.currency)}` }));
@@ -567,11 +610,18 @@ async function viewBills(view) {
   search.addEventListener('input', () => { clearTimeout(debounce); debounce = setTimeout(() => { S.q = search.value.trim(); reload(); }, 300); });
   const month = h('input', { type: 'month', value: S.billsMonth });
   month.addEventListener('change', () => { S.billsMonth = month.value || monthOf(new Date()); reload(); });
+  const reimbSel = sel([['', '全部'], ['pending', '待报销'], ['reimbursed', '已报销']], S.reimbStatus || '');
+  reimbSel.addEventListener('change', () => { S.reimbStatus = reimbSel.value; reload(); });
+  const runInput = h('input', { type: 'search', placeholder: 'run_id', value: S.reimbRun || '' });
+  let runDebounce;
+  runInput.addEventListener('input', () => { clearTimeout(runDebounce); runDebounce = setTimeout(() => { S.reimbRun = runInput.value.trim(); reload(); }, 300); });
   const csv = h('a', { class: 'btn secondary small', href: `/api/export/csv?month=${S.billsMonth}`, download: '', text: '导出 CSV' });
 
   async function loadPage() {
     const qs = new URLSearchParams({ month: S.billsMonth, limit: PAGE, offset });
     if (S.q) qs.set('q', S.q);
+    if (S.reimbStatus) qs.set('reimbursement_status', S.reimbStatus);
+    if (S.reimbRun) qs.set('reimbursement_run_id', S.reimbRun);
     const r = await api(`/api/transactions?${qs}`);
     let box = list.lastElementChild && list.lastElementChild.classList.contains('list') ? list.lastElementChild : null;
     for (const t of r.transactions) {
@@ -596,6 +646,7 @@ async function viewBills(view) {
   more.addEventListener('click', () => guard(loadPage));
   view.append(h('div', { class: 'card' },
     h('div', { class: 'grid2' }, field('月份', month), field('搜索', search)),
+    h('div', { class: 'grid2' }, field('报销状态', reimbSel), field('报销批次 run_id', runInput)),
     h('div', { class: 'row between' }, h('span', { class: 'small muted', text: '点击条目可编辑 / 删除' }), csv)),
   list, more);
   await loadPage();
@@ -642,6 +693,7 @@ async function openTxDrawer(id) {
       field('备注', mk('description', h('input', { value: t.description || '', maxlength: 500 }))),
       h('details', { class: 'more', open: t.items.length > 0 }, h('summary', { text: '商品明细' }), items.el),
       receiptsBlock(t),
+      reimbBlock(t),
       t.raw_input ? h('p', { class: 'small muted', text: `原始输入：${t.raw_input}` }) : null,
       h('p', { class: 'small muted', text: `来源：${t.source}${t.ai_confidence != null ? ` · AI 置信度 ${Math.round(t.ai_confidence * 100)}%` : ''}` }),
       h('div', { class: 'btnrow' },
