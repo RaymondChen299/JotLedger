@@ -219,6 +219,8 @@ GitHub 下载的 `.shortcut` 文件在 iPhone“文件”中可能不会自动�
 
 - `POST /api/reimbursements/import` — `{ source, run_id, items: [{ external_ref, idempotency_key?, occurred_at?, merchant, description?, amount_cents | amount, currency?, category_name | category_id?, account_id?, tags?, receipt_url? }] }` → `{ ok, results: [{ external_ref, transaction_id, duplicate, reimbursement_status }] }`。按 `(用户, external_ref)` 幂等，重放不改余额；`receipt_url` 以 `external_url` 指针保存。
 - `POST /api/reimbursements/confirm` — `{ source?, run_id?, external_refs?, transaction_ids?, confirmation_source: 'auto_callback' | 'manual', confirmed_at?, confirmed_by?, total_reimbursed_cents?, account_id?, currency?, create_offsetting_income?, note? }`（`run_id` / `external_refs` / `transaction_ids` 至少一项，多个选择器取交集）。`manual` 可复核 `auto_callback` 确认；`auto_callback` 不会降级已有的 `manual` 确认。`create_offsetting_income: true` 且 `total_reimbursed_cents > 0` 时创建一笔幂等键为 `reimb_income:<run_id>` 的收入，重试不会重复入账。
+- `POST /api/reimbursements/submit` — `{ run_id?, external_refs?, transaction_ids?, note? }`（至少一项，取交集）：把 `pending` 的待报销支出标记为 `submitted`（报销中），幂等且不会降级 `reimbursed`；返回 `{ ok, updated, transaction_ids }`。CSV 导出附带 `reimbursable`、`reimbursement_*` 列。账单页在按报销状态 / run_id 筛选时提供“批量手动确认已报销”。
+- 分类组管理：`PUT` / `DELETE /api/category-groups/:id`、`POST /api/category-groups/reorder`、`POST /api/category-groups/:id/merge`（仅浏览器会话，API Token 返回 403）；`/api/summary` 新增 `by_category_group`（含 `group_budget_cents`）。标签管理：`GET /api/tags`、`POST /api/tags/rename`、`DELETE /api/tags`。账户页提供“管理分类组”和“标签管理”。
 - `GET /api/transactions?reimbursement_status=&reimbursement_run_id=` 过滤；`/api/ingest` 可选透传 `reimbursable` 与 `reimbursement_*`；`jotledger-db-v1` 备份包含新列。
 
 
@@ -257,7 +259,7 @@ bash scripts/run-smoke.sh
 
 ## API 速览
 
-`/api/transactions`（含 transfer / reward_credit）· `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/identifiers` · `/api/accounts/:id/rewards` · `/api/reward-accounts` · `/api/reward-events` · `/api/category-groups` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `POST /api/reimbursements/import` · `POST /api/reimbursements/confirm` · `POST /api/mcp` · `POST /api/settings/wipe` · `POST /api/export/vault` · `POST /api/import/vault` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`。
+`/api/transactions`（含 transfer / reward_credit）· `/api/summary?month=` · `/api/export/csv?month=` · `/api/accounts/:id/balances` · `/api/accounts/:id/identifiers` · `/api/accounts/:id/rewards` · `/api/reward-accounts` · `/api/reward-events` · `/api/category-groups` · `/api/categories` · `/api/budgets` · `/api/recurring` · `POST /api/recurring/run` · `/api/settings/currency` · `/api/fx/rates` · `/api/fx/refresh` · `POST /api/reimbursements/import` · `POST /api/reimbursements/confirm` · `POST /api/reimbursements/submit` · `/api/tags` · `/api/category-groups/:id` · `POST /api/mcp` · `POST /api/settings/wipe` · `POST /api/export/vault` · `POST /api/import/vault` · `/api/receipts/:id` · `/api/tokens` · `/api/ai/usage` · `/api/settings/ai` · `/api/export/database` · `POST /api/import/spreadsheet` · `/api/export/personal-vault` · `/api/auth/{login,callback,logout,me}`。
 
 ## 隐私与安全
 

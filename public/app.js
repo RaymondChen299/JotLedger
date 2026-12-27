@@ -301,6 +301,29 @@ async function viewOverview(view) {
         h('span', { class: 'small muted', text: `${money(c.total_cents, cur)} · ${c.percent}%` })),
       h('div', { class: 'bar' }, fill)));
   }
+  if ((sum.by_category_group || []).length) {
+    const gCard = h('div', { class: 'card' }, h('h2', { text: '分类组支出' }));
+    for (const g of sum.by_category_group) {
+      const fill = h('i', {});
+      fill.style.width = `${Math.max(2, g.percent)}%`;
+      const budget = g.group_budget_cents;
+      let over = false;
+      const row = h('div', { class: 'catrow' },
+        h('div', { class: 'row between' },
+          h('span', { text: g.name }),
+          h('span', { class: 'small muted', text: `${money(g.total_cents, cur)} · ${g.percent}%${budget ? ` / 预算 ${money(budget, cur)}` : ''}` })),
+        h('div', { class: 'bar' }, fill));
+      if (budget) {
+        over = g.total_cents > budget;
+        const bfill = h('i', {});
+        bfill.style.width = `${Math.min(100, Math.round((g.total_cents / budget) * 100))}%`;
+        if (over) bfill.style.background = 'var(--warn)';
+        row.append(h('div', { class: 'bar' }, bfill));
+      }
+      gCard.append(row);
+    }
+    view.append(gCard);
+  }
   view.append(catCard);
 
   // budgets
@@ -368,6 +391,24 @@ async function confirmReimbursement(t, after) {
     after();
   });
 }
+async function submitReimbursement(ids, after) {
+  await guard(async () => {
+    const r = await api('/api/reimbursements/submit', { method: 'POST', body: { transaction_ids: ids } });
+    toast(`已标记 ${r.updated} 笔为报销中`);
+    after();
+  });
+}
+async function confirmReimbursementBatch(ids, after) {
+  if (!ids.length) return;
+  if (!confirm(`确认这 ${ids.length} 笔已报销？`)) return;
+  await guard(async () => {
+    for (let i = 0; i < ids.length; i += 50) {
+      await api('/api/reimbursements/confirm', { method: 'POST', body: { confirmation_source: 'manual', transaction_ids: ids.slice(i, i + 50) } });
+    }
+    toast(`已手动确认 ${ids.length} 笔`);
+    after();
+  });
+}
 function reimbBlock(t) {
   if (!t.reimbursable) return null;
   const meta = [];
@@ -383,6 +424,8 @@ function reimbBlock(t) {
     h('div', {}, reimbBadge(t)),
     meta.length ? h('div', { class: 'small muted', text: meta.join(' · ') }) : null,
     t.reimbursement_note ? h('div', { class: 'small muted', text: `备注：${t.reimbursement_note}` }) : null,
+    t.reimbursement_status === 'pending'
+      ? h('button', { class: 'btn secondary', text: '标记为报销中', onclick: () => submitReimbursement([t.id], reopen) }) : null,
     t.reimbursement_status === 'pending' || t.reimbursement_status === 'submitted'
       ? h('button', { class: 'btn secondary', text: '手动确认已报销', onclick: () => confirmReimbursement(t, reopen) }) : null,
     t.reimbursement_status === 'reimbursed' && t.reimbursement_confirmation_source === 'auto_callback'
@@ -651,13 +694,22 @@ async function viewBills(view) {
   let offset = 0;
   const PAGE = 50;
   let lastDay = null;
+  const loaded = [];
+  const batchBtn = h('button', { class: 'btn secondary block hidden', text: '批量手动确认已报销' });
+  const refreshBatch = () => {
+    const ids = loaded.filter((t) => t.reimbursable && (t.reimbursement_status === 'pending' || t.reimbursement_status === 'submitted')).map((t) => t.id);
+    const show = (S.reimbStatus === 'pending' || S.reimbStatus === 'submitted' || !!S.reimbRun) && ids.length > 0;
+    batchBtn.classList.toggle('hidden', !show);
+    batchBtn.textContent = `批量手动确认已报销（${ids.length} 笔）`;
+    batchBtn.onclick = () => confirmReimbursementBatch(ids, () => reload());
+  };
 
   const search = h('input', { type: 'search', placeholder: '搜索商户 / 备注 / 标签', value: S.q });
   let debounce;
   search.addEventListener('input', () => { clearTimeout(debounce); debounce = setTimeout(() => { S.q = search.value.trim(); reload(); }, 300); });
   const month = h('input', { type: 'month', value: S.billsMonth });
   month.addEventListener('change', () => { S.billsMonth = month.value || monthOf(new Date()); reload(); });
-  const reimbSel = sel([['', '全部'], ['pending', '待报销'], ['reimbursed', '已报销']], S.reimbStatus || '');
+  const reimbSel = sel([['', '全部'], ['pending', '待报销'], ['submitted', '报销中'], ['reimbursed', '已报销']], S.reimbStatus || '');
   reimbSel.addEventListener('change', () => { S.reimbStatus = reimbSel.value; reload(); });
   const runInput = h('input', { type: 'search', placeholder: 'run_id', value: S.reimbRun || '' });
   let runDebounce;
@@ -671,6 +723,7 @@ async function viewBills(view) {
     if (S.reimbRun) qs.set('reimbursement_run_id', S.reimbRun);
     const r = await api(`/api/transactions?${qs}`);
     let box = list.lastElementChild && list.lastElementChild.classList.contains('list') ? list.lastElementChild : null;
+    loaded.push(...r.transactions);
     for (const t of r.transactions) {
       const day = t.occurred_at.slice(0, 10);
       if (day !== lastDay) {
@@ -682,11 +735,12 @@ async function viewBills(view) {
       box.append(txRow(t));
     }
     offset += r.transactions.length;
+    refreshBatch();
     more.classList.toggle('hidden', offset >= r.total);
     if (r.total === 0) list.append(h('div', { class: 'card muted', text: '没有符合条件的记录' }));
   }
   async function reload() {
-    clear(list); offset = 0; lastDay = null;
+    clear(list); offset = 0; lastDay = null; loaded.length = 0;
     csv.setAttribute('href', `/api/export/csv?month=${S.billsMonth}`);
     await guard(loadPage);
   }
@@ -695,7 +749,7 @@ async function viewBills(view) {
     h('div', { class: 'grid2' }, field('月份', month), field('搜索', search)),
     h('div', { class: 'grid2' }, field('报销状态', reimbSel), field('报销批次 run_id', runInput)),
     h('div', { class: 'row between' }, h('span', { class: 'small muted', text: '点击条目可编辑 / 删除' }), csv)),
-  list, more);
+  batchBtn, list, more);
   await loadPage();
 }
 
@@ -828,7 +882,10 @@ async function viewAccounts(view) {
   // categories
   const chips = h('div', { class: 'chips' });
   for (const c of S.categories) chips.append(h('span', { class: 'chip', text: `${categoryLabel(c)}${c.tip_expected ? ' · 小费' : ''}${c.kind === 'income' ? ' (收入)' : ''}`, onclick: () => openCategoryDrawer(c) }));
-  view.append(sectionHead('分类', '＋ 添加', () => openCategoryDrawer(null)), h('div', { class: 'card' }, chips));
+  view.append(sectionHead('分类', '＋ 添加', () => openCategoryDrawer(null)), h('div', { class: 'card' }, chips),
+    h('div', { class: 'btnrow' },
+      h('button', { class: 'btn secondary small', text: '管理分类组', onclick: () => openGroupsDrawer() }),
+      h('button', { class: 'btn secondary small', text: '标签管理', onclick: () => openTagsDrawer() })));
 
   // budgets
   const bBox = h('div', { class: 'list' });
@@ -858,6 +915,84 @@ async function viewAccounts(view) {
       toast(`已生成 ${r.created} 笔`); render();
     }) }));
 }
+// ---------- 分类组 / 标签管理 ----------
+async function openGroupsDrawer() {
+  const body = h('div', {});
+  openDrawer('管理分类组', body);
+  const refresh = async () => {
+    const r = await api('/api/category-groups');
+    S.categoryGroups = r.groups;
+    clear(body);
+    const groups = r.groups;
+    if (!groups.length) body.append(h('p', { class: 'muted', text: '还没有分类组' }));
+    for (const kind of ['expense', 'income']) {
+      const list = groups.filter((g) => g.kind === kind);
+      if (!list.length) continue;
+      body.append(h('div', { class: 'daylabel' }, h('span', { text: kind === 'expense' ? '支出分类组' : '收入分类组' })));
+      list.forEach((g, i) => {
+        const others = list.filter((x) => x.id !== g.id);
+        const mergeSel = sel([['', '合并到…'], ...others.map((x) => [x.id, x.name])], '');
+        const act = (fn) => () => guard(async () => { await fn(); await refresh(); render(); });
+        const move = (d) => act(async () => {
+          const ids = groups.map((x) => x.id);
+          const a = ids.indexOf(g.id);
+          const b = ids.indexOf(list[i + d].id);
+          [ids[a], ids[b]] = [ids[b], ids[a]];
+          await api('/api/category-groups/reorder', { method: 'POST', body: { ids } });
+        });
+        body.append(h('div', { class: 'card' },
+          h('div', { class: 'row between' }, h('strong', { text: g.name }),
+            h('span', { class: 'btnrow' },
+              h('button', { class: 'btn secondary small', text: '↑', disabled: i === 0, 'aria-label': '上移', onclick: move(-1) }),
+              h('button', { class: 'btn secondary small', text: '↓', disabled: i === list.length - 1, 'aria-label': '下移', onclick: move(1) }))),
+          h('div', { class: 'btnrow' },
+            h('button', { class: 'btn secondary small', text: '重命名', onclick: act(async () => {
+              const name = prompt('分类组名称', g.name);
+              if (name === null || !name.trim()) return;
+              await api(`/api/category-groups/${g.id}`, { method: 'PUT', body: { name: name.trim() } });
+            }) }),
+            mergeSel,
+            h('button', { class: 'btn secondary small', text: '合并', onclick: act(async () => {
+              if (!mergeSel.value) { toast('请选择目标分类组'); return; }
+              if (!confirm(`将「${g.name}」并入所选分类组？`)) return;
+              await api(`/api/category-groups/${g.id}/merge`, { method: 'POST', body: { target_group_id: mergeSel.value } });
+            }) }),
+            h('button', { class: 'btn secondary small', text: '删除', onclick: act(async () => {
+              if (!confirm(`删除「${g.name}」？其下分类将变为未分组。`)) return;
+              await api(`/api/category-groups/${g.id}`, { method: 'DELETE' });
+            }) }))));
+      });
+    }
+  };
+  await guard(refresh);
+}
+
+async function openTagsDrawer() {
+  const body = h('div', {});
+  openDrawer('标签管理', body);
+  const refresh = async () => {
+    const r = await api('/api/tags');
+    clear(body);
+    if (!r.tags.length) body.append(h('p', { class: 'muted', text: '还没有标签' }));
+    for (const tg of r.tags) {
+      const act = (fn) => () => guard(async () => { await fn(); await refresh(); });
+      body.append(h('div', { class: 'card' },
+        h('div', { class: 'row between' }, h('strong', { text: tg.name }), h('span', { class: 'small muted', text: `${tg.count} 笔` })),
+        h('div', { class: 'btnrow' },
+          h('button', { class: 'btn secondary small', text: '重命名 / 合并', onclick: act(async () => {
+            const to = prompt('新标签名（已存在则合并）', tg.name);
+            if (to === null || !to.trim() || to.trim() === tg.name) return;
+            await api('/api/tags/rename', { method: 'POST', body: { from: tg.name, to: to.trim() } });
+          }) }),
+          h('button', { class: 'btn secondary small', text: '删除', onclick: act(async () => {
+            if (!confirm(`从所有账单中移除标签「${tg.name}」？`)) return;
+            await api('/api/tags', { method: 'DELETE', body: { name: tg.name } });
+          }) }))));
+    }
+  };
+  await guard(refresh);
+}
+
 function sectionHead(title, btnText, onclick) {
   return h('div', { class: 'daylabel' }, h('span', { text: title }), h('a', { href: '#', text: btnText, onclick: (e) => { e.preventDefault(); onclick(); } }));
 }

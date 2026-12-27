@@ -104,6 +104,52 @@ async function importItems(ctx) {
   return json({ ok: true, results });
 }
 
+const SELECT_CHUNK = 40;
+
+async function queryReimbursementRows(env, cols, baseWhere, baseArgs, refs, ids) {
+  const refChunks = refs.length ? Array.from({ length: Math.ceil(refs.length / SELECT_CHUNK) }, (_, i) => refs.slice(i * SELECT_CHUNK, (i + 1) * SELECT_CHUNK)) : [null];
+  const idChunks = ids.length ? Array.from({ length: Math.ceil(ids.length / SELECT_CHUNK) }, (_, i) => ids.slice(i * SELECT_CHUNK, (i + 1) * SELECT_CHUNK)) : [null];
+  const seen = new Map();
+  for (const rc of refChunks) {
+    for (const ic of idChunks) {
+      const where = [...baseWhere];
+      const args = [...baseArgs];
+      if (rc) { where.push(`reimbursement_external_ref IN (${rc.map(() => '?').join(',')})`); args.push(...rc); }
+      if (ic) { where.push(`id IN (${ic.map(() => '?').join(',')})`); args.push(...ic); }
+      const { results } = await env.DB.prepare(`SELECT ${cols} FROM transactions WHERE ${where.join(' AND ')} LIMIT 1000`).bind(...args).all();
+      for (const r of results) {
+        if (!seen.has(r.id)) seen.set(r.id, r);
+        if (seen.size >= 1000) return [...seen.values()];
+      }
+    }
+  }
+  return [...seen.values()];
+}
+
+async function submit(ctx) {
+  const { request, env, user } = ctx;
+  const body = await readJson(request);
+  const runId = str(body.run_id, 120);
+  const refs = strArray(body.external_refs, 'external_refs');
+  const ids = strArray(body.transaction_ids, 'transaction_ids');
+  if (!runId && !refs.length && !ids.length) throw new HttpError(400, 'Provide run_id, external_refs, or transaction_ids');
+  const where = ['user_id = ?', 'reimbursable = 1', "reimbursement_status = 'pending'"];
+  const args = [user.id];
+  if (runId) { where.push('reimbursement_run_id = ?'); args.push(runId); }
+  const rows = await queryReimbursementRows(env, 'id', where, args, refs, ids);
+  const note = str(body.note, 500);
+  const now = nowIso();
+  const stmts = rows.map((r) => env.DB.prepare(
+    "UPDATE transactions SET reimbursement_status = 'submitted', reimbursement_note = COALESCE(?, reimbursement_note), updated_at = ? WHERE id = ? AND user_id = ? AND reimbursement_status = 'pending'"
+  ).bind(note, now, r.id, user.id));
+  let updated = 0;
+  for (let i = 0; i < stmts.length; i += 50) {
+    const res = await env.DB.batch(stmts.slice(i, i + 50));
+    for (const r of res) updated += r.meta?.changes || 0;
+  }
+  return json({ ok: true, updated, transaction_ids: rows.map((r) => r.id) });
+}
+
 async function confirm(ctx) {
   const { request, env, user } = ctx;
   const body = await readJson(request);
@@ -131,11 +177,7 @@ async function confirm(ctx) {
   const args = [user.id];
   if (runId) { where.push('reimbursement_run_id = ?'); args.push(runId); }
   if (source) { where.push('reimbursement_source = ?'); args.push(source); }
-  if (refs.length) { where.push(`reimbursement_external_ref IN (${refs.map(() => '?').join(',')})`); args.push(...refs); }
-  if (ids.length) { where.push(`id IN (${ids.map(() => '?').join(',')})`); args.push(...ids); }
-  const { results: rows } = await env.DB.prepare(
-    `SELECT id, reimbursement_status, reimbursement_confirmation_source FROM transactions WHERE ${where.join(' AND ')} LIMIT 1000`
-  ).bind(...args).all();
+  const rows = await queryReimbursementRows(env, 'id, reimbursement_status, reimbursement_confirmation_source', where, args, refs, ids);
 
   // Updates: not-yet-reimbursed rows, or an auto_callback row being reviewed as manual. Never downgrade manual -> auto.
   const toUpdate = rows.filter((r) => r.reimbursement_status !== 'reimbursed' ||
@@ -145,7 +187,11 @@ async function confirm(ctx) {
     `UPDATE transactions SET reimbursement_status = 'reimbursed', reimbursement_confirmation_source = ?, reimbursement_confirmed_at = ?,
        reimbursement_confirmed_by = ?, reimbursement_note = COALESCE(?, reimbursement_note), updated_at = ? WHERE id = ? AND user_id = ?`
   ).bind(confirmationSource, confirmedAt, confirmedBy, note, now, r.id, user.id));
-  for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+  let updatedCount = 0;
+  for (let i = 0; i < stmts.length; i += 50) {
+    const res = await env.DB.batch(stmts.slice(i, i + 50));
+    for (const r of res) updatedCount += r.meta?.changes || 0;
+  }
 
   let incomeId = null;
   let incomeDuplicate = false;
@@ -166,13 +212,17 @@ async function confirm(ctx) {
     incomeDuplicate = r.duplicate;
   }
   return json({
-    ok: true, matched_count: rows.length, updated_count: toUpdate.length, confirmation_source: confirmationSource,
+    ok: true, matched_count: rows.length, updated_count: updatedCount, confirmation_source: confirmationSource,
     transaction_ids: rows.map((r) => r.id), offsetting_income_transaction_id: incomeId, offsetting_income_duplicate: incomeDuplicate,
   });
 }
 
 export async function handleReimbursementRoutes(ctx) {
   const { request, url } = ctx;
+  if (url.pathname === '/api/reimbursements/submit') {
+    if (request.method !== 'POST') return errorResponse(405, 'Use POST');
+    return submit(ctx);
+  }
   if (url.pathname === '/api/reimbursements/import' || url.pathname === '/api/reimbursements/confirm') {
     if (request.method !== 'POST') return errorResponse(405, 'Use POST');
     return url.pathname.endsWith('/import') ? importItems(ctx) : confirm(ctx);

@@ -21,6 +21,7 @@ async function categoryGroups(ctx) {
     return json({ groups: results });
   }
   if (request.method !== 'POST') return errorResponse(405, 'Use GET or POST');
+  denyToken(ctx);
   const body = await readJson(request);
   const name = str(body.name, 40);
   const kind = body.kind;
@@ -35,6 +36,76 @@ async function categoryGroups(ctx) {
     throw e;
   }
   return json({ group: await db.prepare('SELECT * FROM category_groups WHERE id = ? AND user_id = ?').bind(id, user.id).first() }, 201);
+}
+
+function denyToken(ctx) {
+  if (ctx.via === 'token') throw new HttpError(403, 'API tokens cannot manage category groups');
+}
+
+async function updateGroup(ctx, id) {
+  const { request, env, user } = ctx;
+  denyToken(ctx);
+  const body = await readJson(request);
+  const group = await env.DB.prepare('SELECT * FROM category_groups WHERE id = ? AND user_id = ?').bind(id, user.id).first();
+  if (!group) throw new HttpError(404, 'Group not found');
+  const name = body.name === undefined ? group.name : str(body.name, 41);
+  if (!name || name.length > 40) throw new HttpError(400, 'name must be 1-40 characters');
+  const nameEn = body.name_en === undefined ? group.name_en : str(body.name_en, 40);
+  const sort = body.sort_order === undefined ? group.sort_order : body.sort_order;
+  if (!Number.isInteger(sort) || sort < 0 || sort > 100000) throw new HttpError(400, 'sort_order must be a non-negative integer');
+  try {
+    await env.DB.prepare('UPDATE category_groups SET name = ?, name_en = ?, sort_order = ? WHERE id = ? AND user_id = ?').bind(name, nameEn, sort, id, user.id).run();
+  } catch (e) {
+    if (/UNIQUE/i.test(String(e?.message))) throw new HttpError(409, 'A group with this name already exists');
+    throw e;
+  }
+  return json({ group: await env.DB.prepare('SELECT * FROM category_groups WHERE id = ? AND user_id = ?').bind(id, user.id).first() });
+}
+
+async function deleteGroup(ctx, id) {
+  const { env, user } = ctx;
+  denyToken(ctx);
+  const group = await env.DB.prepare('SELECT id FROM category_groups WHERE id = ? AND user_id = ?').bind(id, user.id).first();
+  if (!group) throw new HttpError(404, 'Group not found');
+  await env.DB.batch([
+    env.DB.prepare('UPDATE categories SET group_id = NULL WHERE group_id = ? AND user_id = ?').bind(id, user.id),
+    env.DB.prepare('DELETE FROM category_groups WHERE id = ? AND user_id = ?').bind(id, user.id),
+  ]);
+  return json({ ok: true });
+}
+
+async function reorderGroups(ctx) {
+  const { request, env, user } = ctx;
+  denyToken(ctx);
+  const body = await readJson(request);
+  const ids = body.ids;
+  if (!Array.isArray(ids) || !ids.length || ids.length > 500 || ids.some((x) => typeof x !== 'string') || new Set(ids).size !== ids.length) {
+    throw new HttpError(400, 'ids must be a non-empty array of unique group ids');
+  }
+  const { results } = await env.DB.prepare('SELECT id FROM category_groups WHERE user_id = ?').bind(user.id).all();
+  const owned = new Set(results.map((r) => r.id));
+  if (ids.some((x) => !owned.has(x))) throw new HttpError(400, 'ids contains an unknown group');
+  const stmts = ids.map((gid, i) => env.DB.prepare('UPDATE category_groups SET sort_order = ? WHERE id = ? AND user_id = ?').bind(i, gid, user.id));
+  for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+  return json({ ok: true });
+}
+
+async function mergeGroup(ctx, id) {
+  const { request, env, user } = ctx;
+  denyToken(ctx);
+  const body = await readJson(request);
+  const targetId = str(body.target_group_id, 64);
+  if (!targetId || targetId === id) throw new HttpError(400, 'target_group_id must be a different group');
+  const { results } = await env.DB.prepare('SELECT id, kind FROM category_groups WHERE user_id = ? AND id IN (?, ?)').bind(user.id, id, targetId).all();
+  const src = results.find((r) => r.id === id);
+  const dst = results.find((r) => r.id === targetId);
+  if (!src || !dst) throw new HttpError(404, 'Group not found');
+  if (src.kind !== dst.kind) throw new HttpError(400, 'Groups must have the same kind');
+  await env.DB.batch([
+    env.DB.prepare('UPDATE categories SET group_id = ? WHERE group_id = ? AND user_id = ?').bind(targetId, id, user.id),
+    env.DB.prepare('DELETE FROM category_groups WHERE id = ? AND user_id = ?').bind(id, user.id),
+  ]);
+  return json({ ok: true });
 }
 
 async function accountIdentifiers(ctx, accountId) {
@@ -255,6 +326,15 @@ export async function handleRewardRoutes(ctx) {
   const { url } = ctx;
   let m = /^\/api\/category-groups$/.exec(url.pathname);
   if (m) return categoryGroups(ctx);
+  if (url.pathname === '/api/category-groups/reorder') return ctx.request.method === 'POST' ? reorderGroups(ctx) : errorResponse(405, 'Use POST');
+  m = /^\/api\/category-groups\/([^/]+)\/merge$/.exec(url.pathname);
+  if (m) return ctx.request.method === 'POST' ? mergeGroup(ctx, m[1]) : errorResponse(405, 'Use POST');
+  m = /^\/api\/category-groups\/([^/]+)$/.exec(url.pathname);
+  if (m) {
+    if (ctx.request.method === 'PUT' || ctx.request.method === 'PATCH') return updateGroup(ctx, m[1]);
+    if (ctx.request.method === 'DELETE') return deleteGroup(ctx, m[1]);
+    return errorResponse(405, 'Use PUT or DELETE');
+  }
   m = /^\/api\/reward-accounts(?:\/([^/]+))?$/.exec(url.pathname);
   if (m) return rewardAccounts(ctx, m[1] || null);
   if (url.pathname === '/api/reward-events') return rewardEvents(ctx);

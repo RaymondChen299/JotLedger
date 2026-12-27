@@ -555,7 +555,7 @@ async function summary(env, url, user) {
   if (!range) throw new HttpError(400, 'month must be YYYY-MM');
   const w = "user_id = ? AND occurred_at >= ? AND occurred_at < ? AND status = 'confirmed' AND kind IN ('expense','income')";
   const a = [user.id, range[0], range[1]];
-  const [totals, byCat, byAcc, daily, budgets, transfers] = await env.DB.batch([
+  const [totals, byCat, byAcc, daily, budgets, transfers, catRowsRes, groupRowsRes] = await env.DB.batch([
     env.DB.prepare(
       `SELECT kind, COUNT(*) AS count, COALESCE(SUM(base_amount_cents),0) AS total_cents,
          COALESCE(SUM(${SCALED('tax_cents')}),0) AS tax_cents, COALESCE(SUM(${SCALED('tip_cents')}),0) AS tip_cents
@@ -583,12 +583,35 @@ async function summary(env, url, user) {
     ).bind(...a),
     env.DB.prepare("SELECT id, category_id, limit_cents, currency FROM budgets WHERE user_id = ? AND period = 'monthly'").bind(user.id),
     env.DB.prepare("SELECT COUNT(*) AS count, COALESCE(SUM(base_amount_cents), 0) AS total_cents FROM transactions WHERE user_id = ? AND occurred_at >= ? AND occurred_at < ? AND kind = 'transfer' AND status = 'confirmed'").bind(user.id, range[0], range[1]),
+    env.DB.prepare(
+      `SELECT c.id AS category_id, COALESCE(c.group_id, pc.group_id) AS group_id FROM categories c
+       LEFT JOIN categories pc ON pc.id = c.parent_id AND pc.user_id = c.user_id WHERE c.user_id = ?`
+    ).bind(user.id),
+    env.DB.prepare("SELECT id, name FROM category_groups WHERE user_id = ? AND kind = 'expense'").bind(user.id),
   ]);
   const t = { expense: null, income: null };
   for (const r of totals.results) t[r.kind] = r;
   const exp = t.expense || { total_cents: 0, count: 0, tax_cents: 0, tip_cents: 0 };
   const inc = t.income || { total_cents: 0, count: 0 };
   const totalExpense = exp.total_cents;
+  const groupOfCat = Object.fromEntries(catRowsRes.results.map((r) => [r.category_id, r.group_id || null]));
+  const groupNames = Object.fromEntries(groupRowsRes.results.map((g) => [g.id, g.name]));
+  const byGroupMap = new Map();
+  for (const r of byCat.results) {
+    const gid = groupNames[groupOfCat[r.category_id]] ? groupOfCat[r.category_id] : null;
+    const e = byGroupMap.get(gid) || { group_id: gid, name: gid ? groupNames[gid] : '未分组', total_cents: 0, count: 0, group_budget_cents: null };
+    e.total_cents += r.total_cents;
+    e.count += r.count;
+    byGroupMap.set(gid, e);
+  }
+  for (const b of budgets.results) {
+    if (!b.category_id) continue;
+    const gid = groupOfCat[b.category_id];
+    const e = gid ? byGroupMap.get(gid) : null;
+    if (e) e.group_budget_cents = (e.group_budget_cents || 0) + b.limit_cents;
+  }
+  const byCategoryGroup = [...byGroupMap.values()].sort((x, y) => y.total_cents - x.total_cents)
+    .map((e) => ({ ...e, percent: totalExpense ? Math.round((e.total_cents / totalExpense) * 1000) / 10 : 0 }));
   const spentByCat = Object.fromEntries(byCat.results.map((r) => [r.category_id, r.total_cents]));
   return json({
     month,
@@ -603,6 +626,7 @@ async function summary(env, url, user) {
     transfer_count: transfers.results[0]?.count || 0,
     transfer_cents: transfers.results[0]?.total_cents || 0,
     by_category: byCat.results.map((r) => ({ ...r, percent: totalExpense ? Math.round((r.total_cents / totalExpense) * 1000) / 10 : 0 })),
+    by_category_group: byCategoryGroup,
     by_account: byAcc.results,
     daily: daily.results,
     budgets: budgets.results.map((b) => {
@@ -625,7 +649,7 @@ async function exportCsv(env, url, user) {
   fake.searchParams.set('month', month);
   const { where, args } = buildFilters(fake, user);
   const { results } = await env.DB.prepare(`${LIST_SELECT} WHERE ${where} ORDER BY t.occurred_at ASC LIMIT 50000`).bind(...args).all();
-  const header = ['date', 'kind', 'merchant', 'description', 'amount', 'currency', 'exchange_rate', 'base_amount', 'subtotal', 'tax', 'tax_label', 'tip', 'discount', 'to_amount', 'to_currency', 'from_account', 'to_account', 'category', 'payment_method', 'source', 'tags', 'status', 'id'];
+  const header = ['date', 'kind', 'merchant', 'description', 'amount', 'currency', 'exchange_rate', 'base_amount', 'subtotal', 'tax', 'tax_label', 'tip', 'discount', 'to_amount', 'to_currency', 'from_account', 'to_account', 'category', 'payment_method', 'source', 'tags', 'status', 'id', 'reimbursable', 'reimbursement_status', 'reimbursement_run_id', 'reimbursement_confirmation_source', 'reimbursement_confirmed_at'];
   const lines = [header.join(',')];
   for (const r of results) {
     let tags = '';
@@ -636,6 +660,8 @@ async function exportCsv(env, url, user) {
       fromCents(r.subtotal_cents), fromCents(r.tax_cents), csvCell(r.tax_label, true), fromCents(r.tip_cents), fromCents(r.discount_cents),
       fromCents(r.to_amount_cents), csvCell(r.to_currency), csvCell(r.account_name, true), csvCell(r.to_account_name, true), csvCell(r.category_name, true),
       csvCell(r.payment_method, true), csvCell(r.source), csvCell(tags, true), csvCell(r.status), csvCell(r.id),
+      csvCell(r.reimbursable ? 1 : 0), csvCell(r.reimbursement_status, true), csvCell(r.reimbursement_run_id, true),
+      csvCell(r.reimbursement_confirmation_source, true), csvCell(r.reimbursement_confirmed_at, true),
     ].join(','));
   }
   return new Response('\uFEFF' + lines.join('\r\n') + '\r\n', {
@@ -647,6 +673,67 @@ async function exportCsv(env, url, user) {
   });
 }
 
+
+// ---------- Tag management ----------
+
+function tagList(raw) {
+  try { const a = JSON.parse(raw); return Array.isArray(a) ? a.filter((x) => typeof x === 'string') : []; } catch { return []; }
+}
+
+async function tagRows(env, user, matchTag = null) {
+  if (matchTag !== null) {
+    const needle = `%${likeEscape(JSON.stringify(matchTag))}%`;
+    const { results } = await env.DB.prepare(
+      "SELECT id, tags_json, kind, status, base_amount_cents FROM transactions WHERE user_id = ? AND tags_json IS NOT NULL AND tags_json != '[]' AND tags_json LIKE ? ESCAPE '\\' LIMIT 50000"
+    ).bind(user.id, needle).all();
+    return results;
+  }
+  const { results } = await env.DB.prepare("SELECT id, tags_json, kind, status, base_amount_cents FROM transactions WHERE user_id = ? AND tags_json IS NOT NULL AND tags_json != '[]' LIMIT 50000").bind(user.id).all();
+  return results;
+}
+
+async function tagRoutes(ctx) {
+  const { request, env, url, user } = ctx;
+  const method = request.method;
+  if (method === 'GET') {
+    if (url.pathname !== '/api/tags') return errorResponse(405, 'Use POST');
+    const map = new Map();
+    for (const r of await tagRows(env, user)) {
+      for (const name of new Set(tagList(r.tags_json))) {
+        const e = map.get(name) || { name, count: 0, total_cents: 0 };
+        e.count++;
+        if (r.kind === 'expense' && r.status === 'confirmed') e.total_cents += r.base_amount_cents || 0;
+        map.set(name, e);
+      }
+    }
+    return json({ tags: [...map.values()].sort((a, b) => b.count - a.count || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) });
+  }
+  if (method !== 'POST' && method !== 'DELETE') return errorResponse(405, 'Method not allowed');
+  if (ctx.via === 'token') return errorResponse(403, 'API tokens cannot manage tags');
+  const isRename = method === 'POST';
+  if (isRename && url.pathname !== '/api/tags/rename') return errorResponse(404, 'Not found');
+  if (!isRename && url.pathname !== '/api/tags') return errorResponse(404, 'Not found');
+  let body = {};
+  if (isRename || (request.headers.get('content-type') || '').includes('json')) body = await readJson(request);
+  const clean = (v) => (typeof v === 'string' ? v.trim() : '');
+  const from = clean(isRename ? body.from : (body.name ?? url.searchParams.get('name')));
+  const to = isRename ? clean(body.to) : null;
+  if (!from || from.length > 40) throw new HttpError(400, 'tag name must be 1-40 characters');
+  if (isRename && (!to || to.length > 32 || /[,，#\s]/.test(to) || to === from)) {
+    throw new HttpError(400, 'to must be a different tag of 1-32 characters without spaces, commas, or #');
+  }
+  const now = nowIso();
+  const stmts = [];
+  for (const r of await tagRows(env, user, from)) {
+    const tags = tagList(r.tags_json);
+    if (!tags.includes(from)) continue;
+    const next = [...new Set(isRename ? tags.map((x) => (x === from ? to : x)) : tags.filter((x) => x !== from))];
+    stmts.push(env.DB.prepare('UPDATE transactions SET tags_json = ?, updated_at = ? WHERE id = ? AND user_id = ?').bind(JSON.stringify(next), now, r.id, user.id));
+  }
+  for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+  return json({ ok: true, updated: stmts.length });
+}
+
 // ---------- Router ----------
 
 export async function handleTransactionRoutes(ctx) {
@@ -655,6 +742,7 @@ export async function handleTransactionRoutes(ctx) {
   const method = request.method;
 
   if (path === '/api/summary' && method === 'GET') return summary(env, url, user);
+  if (path === '/api/tags' || path === '/api/tags/rename') return tagRoutes(ctx);
   if (path === '/api/export/csv' && method === 'GET') return exportCsv(env, url, user);
 
   if (path === '/api/transactions') {
