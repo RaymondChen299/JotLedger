@@ -34,3 +34,8 @@ DEFAULT_TIMEZONE = "America/Edmonton"
 GEMINI_MODEL = "gemini-3.8-flash"
 AI_DAILY_MAX_REQUESTS = "50"
 RECEIPT_STORAGE_MODE = "r2"
+# Admin toggles for high-risk action step-up auth (replaces static confirmation phrases when enabled).
+STEPUP_PASSCODE_ENABLED = "false"
+STEPUP_ENTRA_MFA_ENABLED = "false"
+STEPUP_ENTRA_REQUIRE_MFA_CLAIM = "false"
+STEPUP_TTL_SECONDS = "300"

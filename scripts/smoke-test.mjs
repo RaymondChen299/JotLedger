@@ -188,6 +188,8 @@ OQ.clearOfflineQueue();
 ok(OQ.listOfflineQueue().length === 0, '8) clearOfflineQueue');
 
 // 9. account data wipe (last: destructive, ephemeral DB only)
+r = await http('/api/settings/stepup');
+ok(r.status === 200 && r.data.stepup.stepup_required === false && r.data.stepup.passcode_enabled === false, '9) default mode keeps stepup disabled (DELETE_MY_DATA compatible)');
 ok((await http('/api/settings/wipe', { method: 'POST', token: T, body: { confirm: 'DELETE_MY_DATA' } })).status === 403, '9) wipe refuses API token (403)');
 ok((await http('/api/settings/wipe', { method: 'POST', body: {} })).status === 400, '9) wipe without confirm -> 400');
 ok((await http('/api/settings/wipe', { method: 'POST', body: { confirm: 'yes' } })).status === 400, '9) wipe with wrong confirm -> 400');

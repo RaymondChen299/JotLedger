@@ -10,8 +10,10 @@ import { handleRecurringRoutes, processDueRecurringRules } from './routes/recurr
 import { handleRewardRoutes } from './routes/rewards.js';
 import { handleMcpRoutes } from './routes/mcp.js';
 import { handleReimbursementRoutes } from './routes/reimbursements.js';
+import { handleStepUpRoutes } from './stepup.js';
 
 const ROUTES = [
+  handleStepUpRoutes,
   handleTokenRoutes,
   handleSettingsRoutes,
   handleRewardRoutes,

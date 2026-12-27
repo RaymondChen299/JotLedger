@@ -45,6 +45,39 @@ export async function decryptVault(envelope, passphrase) {
   return JSON.parse(dec.decode(pt));
 }
 
+function timingSafeEqualBytes(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+/** PBKDF2-SHA256 passcode hash for Workers (capped at MAX_WORKER_PBKDF2_ITERATIONS). Output: pbkdf2:v1:<iter>:<salt_b64>:<hash_b64> */
+export async function hashPasscode(passcode, iterations = MAX_WORKER_PBKDF2_ITERATIONS) {
+  const iter = Math.min(Math.max(1000, Math.trunc(Number(iterations)) || MAX_WORKER_PBKDF2_ITERATIONS), MAX_WORKER_PBKDF2_ITERATIONS);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const base = await crypto.subtle.importKey('raw', enc.encode(String(passcode)), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, base, 256);
+  return `pbkdf2:v1:${iter}:${bytesToBase64(salt)}:${bytesToBase64(new Uint8Array(bits))}`;
+}
+
+export async function verifyPasscode(passcode, stored) {
+  const m = /^pbkdf2:v1:(\d+):([^:]+):([^:]+)$/.exec(String(stored || ''));
+  if (!m) return false;
+  const iter = Number(m[1]);
+  if (!Number.isInteger(iter) || iter < 1000 || iter > MAX_WORKER_PBKDF2_ITERATIONS) return false;
+  try {
+    const salt = base64ToBytes(m[2]);
+    const expected = base64ToBytes(m[3]);
+    if (salt.length < 16 || expected.length !== 32) return false;
+    const base = await crypto.subtle.importKey('raw', enc.encode(String(passcode)), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, base, 256);
+    return timingSafeEqualBytes(new Uint8Array(bits), expected);
+  } catch {
+    return false;
+  }
+}
+
 /** AIza...1234 — never log or return the plaintext key. */
 export function maskApiKey(key) {
   const k = String(key || '');

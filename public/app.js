@@ -1232,7 +1232,8 @@ function openRuleDrawer(r) {
 const MODE_LABEL = { single: '单人模式', entra: 'Microsoft Entra SSO（多用户）', access: 'Cloudflare Access' };
 
 async function viewSettings(view) {
-  const tokens = await api('/api/tokens');
+  const [tokens, stepupRes] = await Promise.all([api('/api/tokens'), api('/api/settings/stepup')]);
+  const stepup = stepupRes.stepup;
   const me = S.me;
   const u = me.user || {};
   view.append(h('div', { class: 'card' }, h('h2', { text: '账号与认证' }),
@@ -1251,8 +1252,9 @@ async function viewSettings(view) {
       ? h('div', { class: 'notice', text: '单人模式没有登录页：请确保部署地址保密，或在前面加 Cloudflare Access / 改用 Entra 模式。' })
       : null));
 
+  view.append(stepUpCard(stepup));
   await currencySettingsCard(view);
-  await aiSettingsCards(view);
+  await aiSettingsCards(view, stepup);
 
   const tokBox = h('div', { class: 'card' }, h('h2', { text: 'iOS 快捷指令 API Token' }),
     h('p', { class: 'small muted', text: `接口：POST ${location.origin}/api/ingest · Header: Authorization: Bearer <Token>` }));
@@ -1278,7 +1280,7 @@ async function viewSettings(view) {
       } }));
   }) }), reveal);
   view.append(tokBox);
-  view.append(dangerCard());
+  view.append(dangerCard(stepup));
   view.append(h('p', { class: 'small muted', text: '记个账 JotLedger · 金额以整数分存储 · 数据仅属于你自己' }));
 }
 
@@ -1790,7 +1792,120 @@ function spreadsheetImportCard() {
     h('button', { class: 'btn secondary', text: '选择 .xlsx 文件', onclick: () => { document.body.append(input); input.click(); } }));
 }
 
-async function aiSettingsCards(view) {
+function stepUpMethodLabel(m) {
+  return m === 'entra_mfa' ? 'Azure Entra 强制 SSO 二步验证' : m === 'passcode' ? '独立二步验证密码' : m;
+}
+
+function isStepUpActive(stepup) {
+  if (!stepup || !stepup.stepup_active || !stepup.stepup_expires_at) return false;
+  const exp = Date.parse(stepup.stepup_expires_at);
+  return Number.isFinite(exp) && Date.now() < exp - 2000;
+}
+
+function stepUpCard(stepup) {
+  const active = isStepUpActive(stepup);
+  const enabledLabels = [];
+  if (stepup.passcode_enabled) enabledLabels.push('独立密码');
+  if (stepup.entra_mfa_enabled) enabledLabels.push('Azure Entra 强制 SSO MFA');
+  const box = h('div', { class: 'card' }, h('h2', { text: '高危操作二步验证（Step-up Auth）' }),
+    row('管理员策略', enabledLabels.length ? `已开启：${enabledLabels.join(' / ')}` : '未开启（高危清空使用固定口令确认）'));
+  if (stepup.entra_mfa_configured && !stepup.entra_mfa_enabled) {
+    box.append(h('div', { class: 'notice', text: '管理员已配置 STEPUP_ENTRA_MFA_ENABLED，但当前认证模式不是 Entra，Entra 强制二步验证未生效。' }));
+  }
+  if (!stepup.stepup_required) {
+    box.append(h('p', { class: 'small muted', text: '管理员可通过环境变量 STEPUP_PASSCODE_ENABLED 与 STEPUP_ENTRA_MFA_ENABLED 独立开启或关闭两种验证方式。' }));
+    return box;
+  }
+  box.append(row('当前验证状态', active
+    ? `已通过（${stepUpMethodLabel(stepup.stepup_method)} · 有效期至 ${fmtUtc(stepup.stepup_expires_at)}）`
+    : '未验证（清空数据、导入/导出保险库、修改 AI 密钥时触发）'));
+  if (stepup.passcode_enabled) {
+    box.append(row('个人二步密码', stepup.passcode_configured ? '已设置' : '未设置（请先配置）'));
+    if (stepup.entra_mfa_enabled && !stepup.passcode_configured && !(active && stepup.stepup_method === 'entra_mfa')) {
+      box.append(h('div', { class: 'notice', text: '当前已启用 Azure Entra 强制二步验证，首次设置个人二步密码前请先点击下方按钮完成一次 Entra 二步验证。' }));
+    }
+    const curPass = h('input', { type: 'password', autocomplete: 'current-password', placeholder: '当前二步验证密码' });
+    const newPass = h('input', { type: 'password', autocomplete: 'new-password', placeholder: '至少 8 位密码' });
+    const confirmPass = h('input', { type: 'password', autocomplete: 'new-password', placeholder: '再次输入新密码' });
+    if (stepup.passcode_configured && !active) box.append(field('当前二步验证密码', curPass));
+    box.append(field(stepup.passcode_configured ? '新二步验证密码' : '设置二步验证密码', newPass), field('确认新密码', confirmPass));
+    const btnRow = h('div', { class: 'btnrow' },
+      h('button', { class: 'btn', text: stepup.passcode_configured ? '更新密码' : '保存密码', onclick: () => guard(async () => {
+        if (newPass.value.length < 8) throw new Error('二步验证密码至少 8 位');
+        if (newPass.value !== confirmPass.value) throw new Error('两次输入的密码不一致');
+        const stillActive = isStepUpActive(stepup);
+        if (stepup.passcode_configured && !stillActive && !curPass.value) { render(); throw new Error('验证会话已过期，请输入当前二步验证密码'); }
+        const body = { passcode: newPass.value };
+        if (stepup.passcode_configured && !stillActive) body.current_passcode = curPass.value;
+        try {
+          await api('/api/settings/stepup/passcode', { method: 'PUT', body });
+          toast('二步验证密码已保存'); render();
+        } catch (e) {
+          if (e.status === 403 && stillActive) { stepup.stepup_active = false; render(); }
+          throw e;
+        }
+      }) }));
+    if (stepup.passcode_configured) {
+      btnRow.append(h('button', { class: 'btn secondary', text: '立即验证密码', onclick: () => {
+        const vp = h('input', { type: 'password', autocomplete: 'current-password', placeholder: '输入二步验证密码' });
+        openDrawer('二步验证', h('div', {}, field('二步验证密码', vp),
+          h('button', { class: 'btn block', text: '验证并解锁高危操作', onclick: () => guard(async () => {
+            await api('/api/auth/stepup/verify', { method: 'POST', body: { passcode: vp.value } });
+            closeDrawer(); toast('二步验证已通过'); render();
+          }) })));
+      } }));
+      btnRow.append(h('button', { class: 'btn danger', text: '清除密码', onclick: () => guard(async () => {
+        if (!confirm('确定清除二步验证密码？')) return;
+        const stillActive = isStepUpActive(stepup);
+        if (!stillActive && !curPass.value) { render(); throw new Error('验证会话已过期，请输入当前二步验证密码'); }
+        const body = !stillActive ? { current_passcode: curPass.value } : {};
+        try {
+          await api('/api/settings/stepup/passcode', { method: 'DELETE', body });
+          toast('二步验证密码已清除'); render();
+        } catch (e) {
+          if (e.status === 403 && stillActive) { stepup.stepup_active = false; render(); }
+          throw e;
+        }
+      }) }));
+    }
+    box.append(btnRow);
+  }
+  if (stepup.entra_mfa_enabled) {
+    box.append(h('div', { class: 'btnrow', style: 'margin-top:8px' },
+      h('a', { class: 'btn secondary', href: '/api/auth/stepup/entra?return_to=%2F%23%2Fsettings', text: '使用 Azure Entra 强制 SSO 二步验证' })));
+  }
+  return box;
+}
+
+async function withStepUp(stepup, actionLabel, runWithExtra) {
+  if (!stepup || !stepup.stepup_required) return runWithExtra({});
+  if (isStepUpActive(stepup)) {
+    try { return await runWithExtra({}); }
+    catch (e) {
+      if (!(e instanceof ApiError && e.status === 403 && e.data && e.data.stepup_required)) throw e;
+      stepup.stepup_active = false;
+    }
+  }
+  if (stepup.passcode_enabled && !stepup.passcode_configured && !stepup.entra_mfa_enabled) {
+    toast('请先在上方“高危操作二步验证”卡片中设置二步验证密码');
+    return;
+  }
+  const content = h('div', {}, h('p', { class: 'small muted', text: `执行“${actionLabel}”前需要完成二步验证。` }));
+  if (stepup.passcode_enabled && stepup.passcode_configured) {
+    const passInput = h('input', { type: 'password', autocomplete: 'current-password', placeholder: '输入二步验证密码' });
+    content.append(field('二步验证密码', passInput), h('button', { class: 'btn block', text: `验证并继续：${actionLabel}`, onclick: () => guard(async () => {
+      if (!passInput.value) throw new Error('请输入二步验证密码');
+      await runWithExtra({ stepup_passcode: passInput.value });
+      closeDrawer();
+    }) }));
+  }
+  if (stepup.entra_mfa_enabled) {
+    content.append(h('a', { class: 'btn secondary block', style: 'margin-top:8px', href: '/api/auth/stepup/entra?return_to=%2F%23%2Fsettings', text: '前往 Azure Entra 强制 SSO 二步验证' }));
+  }
+  openDrawer('高危操作二步验证', content);
+}
+
+async function aiSettingsCards(view, stepup) {
   const { settings: s, usage } = await api('/api/settings/ai');
   const reload = () => render();
 
@@ -1808,14 +1923,19 @@ async function aiSettingsCards(view) {
     field('Gemini API Key（保存后不再显示明文）', keyInput),
     h('div', { class: 'btnrow' },
       h('button', { class: 'btn', text: s.has_user_key ? '轮换 Key' : '保存 Key', onclick: () => guard(async () => {
-        if (!keyInput.value.trim()) { toast('请先输入 API Key'); return; }
-        await api('/api/settings/ai', { method: 'PUT', body: { gemini_api_key: keyInput.value.trim() } });
-        toast('Key 已保存'); reload();
+        const val = keyInput.value.trim();
+        if (!val) { toast('请先输入 API Key'); return; }
+        await withStepUp(stepup, s.has_user_key ? '轮换 AI Key' : '保存 AI Key', async (extra) => {
+          await api('/api/settings/ai', { method: 'PUT', body: { gemini_api_key: val, ...extra } });
+          toast('Key 已保存'); reload();
+        });
       }) }),
       s.has_user_key ? h('button', { class: 'btn danger', text: '清除个人 Key', onclick: () => guard(async () => {
         if (!confirm('清除个人 Key？之后将使用服务端默认 Key（如有）。')) return;
-        await api('/api/settings/ai', { method: 'PUT', body: { clear_api_key: true } });
-        toast('已清除'); reload();
+        await withStepUp(stepup, '清除个人 AI Key', async (extra) => {
+          await api('/api/settings/ai', { method: 'PUT', body: { clear_api_key: true, ...extra } });
+          toast('已清除'); reload();
+        });
       }) }) : null),
     h('div', { class: 'btnrow' }, h('button', { class: 'btn secondary', text: '测试连通性（不消耗额度）', onclick: () => guard(async () => {
       clear(testOut);
@@ -1926,17 +2046,19 @@ async function aiSettingsCards(view) {
         const p = pass.value;
         if (!p && !confirm('未设置密码：文件将以明文保存你的 API Key。确定继续？')) return;
         if (p && p.length < 8) throw new Error('保险库密码至少 8 位');
-        // The passphrase never leaves the browser: fetch the plaintext vault over TLS, then encrypt locally.
-        const vault = await api('/api/export/vault', { method: 'POST', body: { include_ledger: withLedger.checked } });
-        let out = vault;
-        if (p) {
-          if (!window.JotVault) throw new Error('加密模块未加载，请刷新页面后重试');
-          out = await window.JotVault.encryptVaultClient({ exported_at: vault.exported_at, data: vault.data }, p);
-        }
-        const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(out)], { type: 'application/json' })), download: `jotledger-vault-${new Date().toISOString().slice(0, 10)}.json` });
-        document.body.append(a); a.click(); a.remove();
-        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-        toast(p ? '已加密导出' : '已明文导出，请妥善保管');
+        await withStepUp(stepup, '导出个人保险库', async (extra) => {
+          // The passphrase never leaves the browser: fetch the plaintext vault over TLS, then encrypt locally.
+          const vault = await api('/api/export/vault', { method: 'POST', body: { include_ledger: withLedger.checked, ...extra } });
+          let out = vault;
+          if (p) {
+            if (!window.JotVault) throw new Error('加密模块未加载，请刷新页面后重试');
+            out = await window.JotVault.encryptVaultClient({ exported_at: vault.exported_at, data: vault.data }, p);
+          }
+          const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(out)], { type: 'application/json' })), download: `jotledger-vault-${new Date().toISOString().slice(0, 10)}.json` });
+          document.body.append(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+          toast(p ? '已加密导出' : '已明文导出，请妥善保管');
+        });
       }) }),
       h('button', { class: 'btn secondary', text: '导入恢复', onclick: () => pickJsonFile(async (picked) => {
         let obj = picked;
@@ -1967,27 +2089,74 @@ async function aiSettingsCards(view) {
           h('button', { class: 'btn block', text: '确认恢复保险库', onclick: () => guard(async () => {
             if (!confirm('导入将恢复 AI 设置（含 Key）、个人资料、账户定义及可选账本数据。继续？')) return;
             const account_map = Object.fromEntries([...controls].map(([id, control]) => [id, control.value]));
-            const result = await api('/api/import/vault', { method: 'POST', body: { vault: obj, account_map } });
-            toast(`保险库已恢复 · 账户 ${result.restored.accounts || result.restored.ledger?.accounts || 0}`); closeDrawer(); render();
+            await withStepUp(stepup, '恢复个人保险库', async (extra) => {
+              const result = await api('/api/import/vault', { method: 'POST', body: { vault: obj, account_map, ...extra } });
+              toast(`保险库已恢复 · 账户 ${result.restored.accounts || result.restored.ledger?.accounts || 0}`); closeDrawer(); render();
+            });
           }) })));
       }) }))));
 }
 
-function dangerCard() {
+function dangerCard(stepup) {
+  const required = !!(stepup && stepup.stepup_required);
+  const active = isStepUpActive(stepup);
   const confirmInput = h('input', { placeholder: '输入 DELETE_MY_DATA 以确认', autocomplete: 'off', autocapitalize: 'characters' });
+  const stepupPassInput = h('input', { type: 'password', autocomplete: 'current-password', placeholder: '输入二步验证密码以确认' });
   const withAi = h('input', { type: 'checkbox' });
   const reseed = h('input', { type: 'checkbox', checked: true });
+  const authEl = [];
+  if (!required) {
+    authEl.push(field('确认口令', confirmInput));
+  } else if (active) {
+    authEl.push(h('div', { class: 'notice ok', text: `二步验证已通过（${stepUpMethodLabel(stepup.stepup_method)} · 有效期至 ${fmtUtc(stepup.stepup_expires_at)}），无需重复输入口令。` }));
+  } else {
+    if (stepup.passcode_enabled && stepup.passcode_configured) {
+      authEl.push(field('二步验证密码（替代固定口令）', stepupPassInput));
+    } else if (stepup.passcode_enabled && !stepup.passcode_configured) {
+      authEl.push(h('div', { class: 'notice', text: '请先在上方“高危操作二步验证”卡片中设置个人二步验证密码。' }));
+    }
+    if (stepup.entra_mfa_enabled) {
+      authEl.push(h('div', { class: 'btnrow', style: 'margin-bottom:8px' },
+        h('a', { class: 'btn secondary', href: '/api/auth/stepup/entra?return_to=%2F%23%2Fsettings', text: '使用 Azure Entra 强制 SSO 二步验证' })));
+    }
+  }
   return h('div', { class: 'card danger-zone' }, h('h2', { text: '危险区：清空账户数据' }),
     h('p', { class: 'small muted', text: '永久删除你的全部账户、交易、小票（含 R2 文件）、分类、预算、周期规则与奖励数据，且无法撤销。建议先导出备份。' }),
-    field('确认口令', confirmInput),
+    ...authEl,
     h('label', { class: 'row small', style: 'margin-bottom:8px' }, withAi, h('span', { text: '同时清除 AI 设置与 AI 用量（含已保存的 Key）' })),
     h('label', { class: 'row small', style: 'margin-bottom:8px' }, reseed, h('span', { text: '清空后重新创建默认分类与默认账户' })),
     h('button', { class: 'btn danger block', text: '永久删除我的数据', onclick: () => guard(async () => {
-      if (confirmInput.value.trim() !== 'DELETE_MY_DATA') throw new Error('请先输入 DELETE_MY_DATA 确认');
-      if (!confirm('最后确认：所有账本数据将被永久删除。继续？')) return;
-      await api('/api/settings/wipe', { method: 'POST', body: { confirm: 'DELETE_MY_DATA', include_ai_settings: withAi.checked, reseed_defaults: reseed.checked } });
-      OQ()?.clearOfflineQueue(); refreshQueueBanner();
-      toast('数据已清空'); render();
+      const baseBody = { include_ai_settings: withAi.checked, reseed_defaults: reseed.checked };
+      if (!required) {
+        if (confirmInput.value.trim() !== 'DELETE_MY_DATA') throw new Error('请先输入 DELETE_MY_DATA 确认');
+        if (!confirm('最后确认：所有账本数据将被永久删除。继续？')) return;
+        await api('/api/settings/wipe', { method: 'POST', body: { ...baseBody, confirm: 'DELETE_MY_DATA' } });
+        OQ()?.clearOfflineQueue(); refreshQueueBanner();
+        toast('数据已清空'); render();
+        return;
+      }
+      if (isStepUpActive(stepup)) {
+        if (!confirm('最后确认：所有账本数据将被永久删除。继续？')) return;
+        await withStepUp(stepup, '永久删除我的数据', async (extra) => {
+          await api('/api/settings/wipe', { method: 'POST', body: { ...baseBody, ...extra } });
+          OQ()?.clearOfflineQueue(); refreshQueueBanner();
+          toast('数据已清空'); render();
+        });
+        return;
+      }
+      if (stepup.passcode_enabled && stepup.passcode_configured && stepupPassInput.value) {
+        if (!confirm('最后确认：所有账本数据将被永久删除。继续？')) return;
+        await api('/api/settings/wipe', { method: 'POST', body: { ...baseBody, stepup_passcode: stepupPassInput.value } });
+        OQ()?.clearOfflineQueue(); refreshQueueBanner();
+        toast('数据已清空'); render();
+        return;
+      }
+      await withStepUp(stepup, '永久删除我的数据', async (extra) => {
+        if (!confirm('最后确认：所有账本数据将被永久删除。继续？')) return;
+        await api('/api/settings/wipe', { method: 'POST', body: { ...baseBody, ...extra } });
+        OQ()?.clearOfflineQueue(); refreshQueueBanner();
+        toast('数据已清空'); render();
+      });
     }) }));
 }
 
@@ -1995,9 +2164,26 @@ function row(k, v) {
   return h('div', { class: 'row between', style: 'margin-bottom:6px' }, h('span', { class: 'muted', text: k }), h('span', { class: 'ellipsis', text: v || '-' }));
 }
 
+const STEPUP_ERRORS = {
+  entra_cancelled: '已取消 Azure Entra 验证',
+  invalid_state: '登录或验证状态已过期，请重试',
+  identity_mismatch: '二步验证账号与当前登录账号不一致',
+  stale_auth_time: '需要重新完成 Entra 登录验证（auth_time 已过期或缺失）',
+  mfa_claim_missing: 'Entra ID Token 未包含 MFA 声明（请检查应用注册 amr 可选声明）',
+  entra_stepup_disabled: '管理员未开启 Entra 强制二步验证',
+  stepup_secret_missing: '服务端未配置签名密钥，无法完成二步验证',
+};
+
 // ---------- boot ----------
 async function boot() {
   document.querySelectorAll('#tabbar button').forEach((b) => b.addEventListener('click', () => go(b.dataset.tab)));
+  const qs = new URLSearchParams(location.search);
+  const stepupErr = qs.get('stepup_error');
+  if (stepupErr) {
+    qs.delete('stepup_error');
+    const clean = `${location.pathname}${qs.toString() ? `?${qs}` : ''}${location.hash}`;
+    history.replaceState(null, '', clean);
+  }
   try {
     S.me = await api('/api/auth/me');
     sessionStorage.removeItem('jotledger.reauth');
@@ -2008,13 +2194,20 @@ async function boot() {
   if (!S.me.authenticated) {
     OQ()?.setQueueUser(null);
     refreshQueueBanner();
-    if (S.me.auth_mode === 'entra' && S.me.login_url) startEntraLogin(S.me.login_url);
-    else showLogin(S.me);
+    if (stepupErr) {
+      toast(STEPUP_ERRORS[stepupErr] || `登录或二步验证失败（${stepupErr}）`);
+      showLogin(S.me);
+    } else if (S.me.auth_mode === 'entra' && S.me.login_url) {
+      startEntraLogin(S.me.login_url);
+    } else {
+      showLogin(S.me);
+    }
     return;
   }
   OQ()?.setQueueUser(S.me.user?.id || null);
   refreshQueueBanner();
   scheduleFlush();
+  if (stepupErr) toast(STEPUP_ERRORS[stepupErr] || `二步验证失败（${stepupErr}）`);
   const initial = (location.hash || '').replace('#/', '');
   go(TITLES[initial] ? initial : 'overview');
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});

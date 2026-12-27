@@ -94,6 +94,10 @@ jobs:
           ENTRA_CLIENT_ID: ${{ vars.ENTRA_CLIENT_ID || secrets.ENTRA_CLIENT_ID }}
           ENTRA_REDIRECT_URI: ${{ vars.ENTRA_REDIRECT_URI || secrets.ENTRA_REDIRECT_URI }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || secrets.GEMINI_MODEL }}
+          STEPUP_PASSCODE_ENABLED: ${{ vars.STEPUP_PASSCODE_ENABLED || secrets.STEPUP_PASSCODE_ENABLED }}
+          STEPUP_ENTRA_MFA_ENABLED: ${{ vars.STEPUP_ENTRA_MFA_ENABLED || secrets.STEPUP_ENTRA_MFA_ENABLED }}
+          STEPUP_ENTRA_REQUIRE_MFA_CLAIM: ${{ vars.STEPUP_ENTRA_REQUIRE_MFA_CLAIM || secrets.STEPUP_ENTRA_REQUIRE_MFA_CLAIM }}
+          STEPUP_TTL_SECONDS: ${{ vars.STEPUP_TTL_SECONDS || secrets.STEPUP_TTL_SECONDS }}
         run: |
           node --input-type=module <<'NODE'
           import { readFileSync, writeFileSync } from "node:fs";
@@ -155,6 +159,10 @@ jobs:
           replaceOrAppendVar("ENTRA_CLIENT_ID", process.env.ENTRA_CLIENT_ID);
           replaceOrAppendVar("ENTRA_REDIRECT_URI", process.env.ENTRA_REDIRECT_URI);
           replaceOrAppendVar("GEMINI_MODEL", process.env.GEMINI_MODEL);
+          replaceOrAppendVar("STEPUP_PASSCODE_ENABLED", process.env.STEPUP_PASSCODE_ENABLED);
+          replaceOrAppendVar("STEPUP_ENTRA_MFA_ENABLED", process.env.STEPUP_ENTRA_MFA_ENABLED);
+          replaceOrAppendVar("STEPUP_ENTRA_REQUIRE_MFA_CLAIM", process.env.STEPUP_ENTRA_REQUIRE_MFA_CLAIM);
+          replaceOrAppendVar("STEPUP_TTL_SECONDS", process.env.STEPUP_TTL_SECONDS);
 
           writeFileSync("wrangler.ci.toml", toml, "utf8");
           NODE

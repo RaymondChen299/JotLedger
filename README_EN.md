@@ -143,6 +143,10 @@ GitHub Actions deployment prefers repository **Actions Variables**, then falls b
 | `GEMINI_MODEL` | `gemini-3.8-flash` | Model name |
 | `AI_DAILY_MAX_REQUESTS` | `50` | Default primary-model quota per reset period for users who have not customised it; when exceeded the user's setting applies (stop, or switch to the backup model), otherwise the rule-based parser is used and `ai_notice` is returned |
 | `SETTINGS_ENCRYPTION_KEY` (secret) | — | Key for encrypting per-user Gemini API keys (SHA-256 → AES-256-GCM); falls back to `SESSION_SECRET`, else keys are stored as `plain:`. Changing it requires re-entering saved personal keys |
+| `STEPUP_PASSCODE_ENABLED` | `false` | Admin toggle: enable per-user step-up passcode to replace static confirmation phrases (`DELETE_MY_DATA`) on high-risk actions |
+| `STEPUP_ENTRA_MFA_ENABLED` | `false` | Admin toggle: enable Microsoft Entra forced SSO re-auth (`prompt=login&max_age=0`, active when `AUTH_MODE=entra`) |
+| `STEPUP_ENTRA_REQUIRE_MFA_CLAIM` | `false` | Optional: require an MFA factor in the Entra ID token `amr` claim (`mfa`, `fido`, `otp`, etc.). Note: Entra v2.0 ID tokens omit `amr` by default; configure `amr` as an optional ID token claim in App Registration before enabling |
+| `STEPUP_TTL_SECONDS` | `300` | Validity window in seconds (60–1800) for the signed `jgz_stepup` cookie |
 | `RECEIPT_STORAGE_MODE` | `r2` | `r2` / `external` |
 | `SINGLE_USER_ID` / `SINGLE_USER_EMAIL` | `owner` / empty | Used only in `single` mode |
 
@@ -249,7 +253,7 @@ Creates an ephemeral local D1/R2 under `mktemp -d /tmp/jotledger-smoke-XXXXXX` (
 ## Offline queue and one-click wipe
 
 - **Offline queue**: when offline or the network fails, text / manual entries are stored in `localStorage` (`jotledger_offline_queue_v1`, max 50 items, never any token or secret). A "Sync now" pill appears and the queue auto-replays by idempotency key on reconnect, app resume and boot (duplicates count as success, invalid 4xx items are dropped, network / 5xx items stay queued). Photo / voice uploads are not queued.
-- **One-click wipe**: Settings → Danger Zone calls `POST /api/settings/wipe`. Browser session only (API tokens get 403) and it requires `{"confirm":"DELETE_MY_DATA"}` (otherwise 400). It deletes the current user's accounts, transactions, receipts (including R2 objects), categories, budgets, recurring rules, rewards and currency settings; AI settings/usage are wiped only with `include_ai_settings: true`, and `reseed_defaults: true` recreates default categories and account. The user record and API tokens remain.
+- **One-click wipe & Step-up Auth**: Settings → Danger Zone calls `POST /api/settings/wipe` (browser session only; API tokens get 403). Admins can independently toggle `STEPUP_PASSCODE_ENABLED` (per-user 8–128 char PBKDF2-SHA256 passcode with 5-attempt / 5-minute lockout) and `STEPUP_ENTRA_MFA_ENABLED` (forced Microsoft Entra `prompt=login&max_age=0` re-auth). When either toggle is enabled, account wipe, personal vault export/import, and AI API key updates require step-up verification (short-lived signed `jgz_stepup` cookie or inline `stepup_passcode`), **replacing** the static `DELETE_MY_DATA` phrase; when both are disabled, `{"confirm":"DELETE_MY_DATA"}` remains backward-compatible. Wipe deletes the current user's accounts, transactions, receipts (including R2 objects), categories, budgets, recurring rules, rewards and currency settings; AI settings/usage are wiped only with `include_ai_settings: true`, and `reseed_defaults: true` recreates default categories and account. The user record and API tokens remain.
 
 ## API overview
 

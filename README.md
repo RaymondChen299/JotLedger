@@ -143,6 +143,10 @@ GitHub Actions 部署优先读取项目仓库的 **Actions Variables**，缺少�
 | `GEMINI_MODEL` | `gemini-3.8-flash` | 模型名 |
 | `AI_DAILY_MAX_REQUESTS` | `50` | 用户尚未自定义时的默认主模型额度（每个刷新周期）；超限按用户设置停止或切换备用模型，否则降级为规则解析并返回 `ai_notice` |
 | `SETTINGS_ENCRYPTION_KEY`（secret） | — | 加密用户个人 Gemini Key 的密钥（SHA-256 → AES-256-GCM）；缺省回退 `SESSION_SECRET`，都没有则以 `plain:` 存储。更换后已保存的个人 Key 需重新录入 |
+| `STEPUP_PASSCODE_ENABLED` | `false` | 管理员开关：启用独立二步验证密码，替代高危操作时的固定口令（`DELETE_MY_DATA`） |
+| `STEPUP_ENTRA_MFA_ENABLED` | `false` | 管理员开关：启用 Microsoft Entra 强制 SSO 二步验证（`prompt=login&max_age=0`，仅 `AUTH_MODE=entra` 生效） |
+| `STEPUP_ENTRA_REQUIRE_MFA_CLAIM` | `false` | 可选：要求 Entra ID Token 的 `amr` 声明包含强 MFA 因子（如 `mfa`/`fido`/`otp`）。注意：Entra v2.0 ID Token 默认不含 `amr`，开启前需在应用注册「令牌配置」添加可选声明 `amr`，否则会被拒（403） |
+| `STEPUP_TTL_SECONDS` | `300` | 二步验证 `jgz_stepup` Cookie 有效期（秒，范围 60–1800） |
 | `RECEIPT_STORAGE_MODE` | `r2` | `r2` / `external` |
 | `SINGLE_USER_ID` / `SINGLE_USER_EMAIL` | `owner` / 空 | 仅 `single` 模式使用 |
 
@@ -249,7 +253,7 @@ bash scripts/run-smoke.sh
 ## 离线队列与一键清空
 
 - **离线队列**：离线或网络失败时，文本 / 手动记账会存入本机 `localStorage`（`jotledger_offline_queue_v1`，最多 50 条，不保存任何 Token / 密钥），页面顶部显示「立即同步」；联网、回到前台或启动时自动按幂等键重放（重复视为成功，4xx 无效数据丢弃，网络 / 5xx 保留）。拍照 / 语音上传不进队列。
-- **一键清空**：设置页「危险区」调用 `POST /api/settings/wipe`，仅限浏览器会话（API Token 返回 403），必须提交 `{"confirm":"DELETE_MY_DATA"}`（否则 400）。会删除当前用户的账户、交易、小票（含 R2 文件）、分类、预算、周期规则、奖励与币种设置；`include_ai_settings: true` 才清除 AI 设置与用量，`reseed_defaults: true` 重建默认分类与账户。账号与 API Token 本身保留。
+- **一键清空与高危操作二步验证（Step-up Auth）**：设置页「危险区」调用 `POST /api/settings/wipe`（仅限浏览器会话，API Token 返回 403）。管理员可通过环境变量独立开关 `STEPUP_PASSCODE_ENABLED`（用户自设 8–128 位二步密码，PBKDF2-SHA256 哈希，连续错误 5 次锁定 5 分钟）与 `STEPUP_ENTRA_MFA_ENABLED`（触发 Microsoft Entra `prompt=login&max_age=0` 强制重认证）。开启任意一项后，清空数据、导出/导入个人保险库与修改/清除 AI Key 均须通过二步验证（`jgz_stepup` 短期签名 Cookie 或内联 `stepup_passcode`），**替代**静态 `DELETE_MY_DATA` 口令；两者均关闭时保持向后兼容，继续使用 `{"confirm":"DELETE_MY_DATA"}`。会删除当前用户的账户、交易、小票（含 R2 文件）、分类、预算、周期规则、奖励与币种设置；`include_ai_settings: true` 才清除 AI 设置与用量，`reseed_defaults: true` 重建默认分类与账户。账号与 API Token 本身保留。
 
 ## API 速览
 

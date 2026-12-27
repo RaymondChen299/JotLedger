@@ -9,6 +9,7 @@ import { loadAiSettings, effectiveSettings, resolveActiveKey, getAiUsage, testGe
 import { DEFAULT_SYMBOL_MAP, loadCurrencySettings, getRate, refreshFxRates } from '../fx.js';
 import { seedUserDefaults } from '../utils.js';
 import { applyBody, baseInput, createTransaction } from './transactions.js';
+import { stepUpConfig, requireStepUp } from '../stepup.js';
 
 const DB_FORMAT = 'jotledger-db-v1';
 const MAX_IMPORT_BYTES = 25 * 1024 * 1024;
@@ -537,7 +538,8 @@ export async function handleSettingsRoutes(ctx) {
     if (m !== 'POST') return errorResponse(405, 'Use POST');
     if (ctx.via === 'token') return errorResponse(403, 'API tokens cannot wipe account data');
     const body = await readJson(request);
-    if (body.confirm !== 'DELETE_MY_DATA') throw new HttpError(400, 'confirm must be "DELETE_MY_DATA"');
+    if (stepUpConfig(env).required) await requireStepUp(ctx, body);
+    else if (body.confirm !== 'DELETE_MY_DATA') throw new HttpError(400, 'confirm must be "DELETE_MY_DATA"');
     return json(await wipeUserData(env, user, body.include_ai_settings === true, body.reseed_defaults === true));
   }
   if (path === '/api/fx/rates') {
@@ -558,7 +560,11 @@ export async function handleSettingsRoutes(ctx) {
   if (path === '/api/settings/ai') {
     if (m === 'GET') return json(await settingsView(env, user));
     if (m === 'PUT') {
-      await applyAiSettings(env, user.id, await readJson(request));
+      const body = await readJson(request);
+      if (body.clear_api_key === true || (typeof body.gemini_api_key === 'string' && body.gemini_api_key.trim())) {
+        await requireStepUp(ctx, body);
+      }
+      await applyAiSettings(env, user.id, body);
       return json(await settingsView(env, user));
     }
     return errorResponse(405, 'Method not allowed');
@@ -598,6 +604,7 @@ export async function handleSettingsRoutes(ctx) {
   if (VAULT_EXPORT_PATHS.has(path)) {
     if (m !== 'POST') return errorResponse(405, 'Use POST');
     const body = await readJson(request);
+    await requireStepUp(ctx, body);
     // The Worker only ever returns the plaintext vault over TLS; encryption happens in the browser (public/vault-crypto.js).
     if (typeof body.passphrase === 'string' && body.passphrase) {
       throw new HttpError(400, 'Do not send the passphrase to the server: fetch the plaintext vault and encrypt it in the browser');
@@ -669,6 +676,7 @@ export async function handleSettingsRoutes(ctx) {
       const { results: existingAccounts } = await env.DB.prepare('SELECT id, name, type, currency, archived, is_multicurrency FROM accounts WHERE user_id = ? ORDER BY archived, name').bind(user.id).all();
       return json({ preview: true, include_ledger: !!data.ledger, accounts: profiles.map((a) => ({ id: a.id, name: a.name, type: a.type, currency: a.currency })), existing_accounts: existingAccounts });
     }
+    await requireStepUp(ctx, body);
     await validateAccountMapping(env, user, data.ledger?.accounts || data.account_profiles, body.account_map || {}, !!(data.ledger?.transactions || []).length);
     const result = { profile: false, ai_settings: false, ledger: null, accounts: 0, api_tokens_skipped: Array.isArray(data.api_tokens) ? data.api_tokens.length : 0 };
     if (data.ai_settings && typeof data.ai_settings === 'object') {
