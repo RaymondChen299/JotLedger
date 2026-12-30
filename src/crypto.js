@@ -1,5 +1,5 @@
 // Web Crypto helpers: at-rest secret encryption, passphrase-protected vault, API key masking.
-import { bytesToBase64, base64ToBytes } from './utils.js';
+import { bytesToBase64, base64ToBytes, b64urlEncode, b64urlDecodeToBytes, HttpError } from './utils.js';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -7,24 +7,57 @@ export const VAULT_FORMAT = 'jotledger-vault-v1';
 export const VAULT_ITERATIONS = 310000; // produced/consumed by the browser (public/vault-crypto.js)
 // Worker-side PBKDF2 is capped far below the browser value: more iterations risk Workers CPU limit (error 1102).
 export const MAX_WORKER_PBKDF2_ITERATIONS = 100000;
+const MIN_ENCRYPTION_SECRET_LEN = 16;
 
 async function keyFromSecret(secret) {
   const raw = await crypto.subtle.digest('SHA-256', enc.encode(String(secret)));
   return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
 }
 
-/** AES-256-GCM with key = SHA-256(secret). Output: enc:v1:<iv_b64>:<ct_b64> */
-export async function encryptAtRest(plaintext, secret) {
+export function secretAadForUser(userId) {
+  if (!userId) return null;
+  return `jotledger:secret:${String(userId)}`;
+}
+
+/**
+ * AES-256-GCM with key = SHA-256(secret).
+ * When `aad` is provided: enc:v2:<iv_b64url>:<ct_b64url> with AES-GCM additionalData bound to `aad`.
+ * Legacy (no `aad`): enc:v1:<iv_b64>:<ct_b64>.
+ */
+export async function encryptAtRest(plaintext, secret, aad = null) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await keyFromSecret(secret), enc.encode(plaintext));
+  const key = await keyFromSecret(secret);
+  if (aad) {
+    const ct = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData: enc.encode(String(aad)) },
+      key,
+      enc.encode(plaintext)
+    );
+    return `enc:v2:${b64urlEncode(iv)}:${b64urlEncode(new Uint8Array(ct))}`;
+  }
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(plaintext));
   return `enc:v1:${bytesToBase64(iv)}:${bytesToBase64(new Uint8Array(ct))}`;
 }
 
-export async function decryptAtRest(encoded, secret) {
-  const m = /^enc:v1:([^:]+):([^:]+)$/.exec(String(encoded || ''));
-  if (!m) throw new Error('Unsupported ciphertext format');
+export async function decryptAtRest(encoded, secret, aad = null) {
+  const raw = String(encoded || '');
+  const m2 = /^enc:v2:([^:]+):([^:]+)$/.exec(raw);
+  if (m2) {
+    if (!aad) throw new Error('Missing AAD for v2 ciphertext');
+    const pt = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: b64urlDecodeToBytes(m2[1]), additionalData: enc.encode(String(aad)) },
+      await keyFromSecret(secret),
+      b64urlDecodeToBytes(m2[2])
+    );
+    return dec.decode(pt);
+  }
+  const m1 = /^enc:v1:([^:]+):([^:]+)$/.exec(raw);
+  if (!m1) throw new Error('Unsupported ciphertext format');
   const pt = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: base64ToBytes(m[1]) }, await keyFromSecret(secret), base64ToBytes(m[2]));
+    { name: 'AES-GCM', iv: base64ToBytes(m1[1]) },
+    await keyFromSecret(secret),
+    base64ToBytes(m1[2])
+  );
   return dec.decode(pt);
 }
 
@@ -88,22 +121,40 @@ export function maskApiKey(key) {
 // ---- API key sealing helpers (secret = SETTINGS_ENCRYPTION_KEY || SESSION_SECRET) ----
 
 export function settingsSecret(env) {
-  return env.SETTINGS_ENCRYPTION_KEY || env.SESSION_SECRET || null;
+  const s = (env && (env.SETTINGS_ENCRYPTION_KEY || env.SESSION_SECRET)) || '';
+  return typeof s === 'string' && s.length >= MIN_ENCRYPTION_SECRET_LEN ? s : null;
 }
 
-export async function sealApiKey(env, key) {
+function legacySettingsSecret(env) {
+  return (env && (env.SETTINGS_ENCRYPTION_KEY || env.SESSION_SECRET)) || null;
+}
+
+export async function sealApiKey(env, key, userId = null) {
   const secret = settingsSecret(env);
-  return secret ? encryptAtRest(key, secret) : `plain:${key}`;
+  if (!secret) {
+    const mode = String((env && env.AUTH_MODE) || 'access').trim().toLowerCase();
+    if (mode !== 'single') {
+      throw new HttpError(
+        500,
+        'Server encryption key (SETTINGS_ENCRYPTION_KEY or SESSION_SECRET, min 16 chars) is required in access/entra mode'
+      );
+    }
+    return `plain:${key}`;
+  }
+  return encryptAtRest(key, secret, secretAadForUser(userId));
 }
 
 /** Returns plaintext key or null when it cannot be recovered. */
-export async function openApiKey(env, stored) {
+export async function openApiKey(env, stored, userId = null) {
   if (!stored) return null;
-  if (stored.startsWith('plain:')) return stored.slice(6) || null;
-  const secret = settingsSecret(env);
+  if (stored.startsWith('plain:')) {
+    const mode = String((env && env.AUTH_MODE) || 'access').trim().toLowerCase();
+    return mode === 'single' ? (stored.slice(6) || null) : null;
+  }
+  const secret = stored.startsWith('enc:v2:') ? settingsSecret(env) : legacySettingsSecret(env);
   if (!secret) return null;
   try {
-    return await decryptAtRest(stored, secret);
+    return await decryptAtRest(stored, secret, secretAadForUser(userId));
   } catch {
     return null;
   }

@@ -1,5 +1,5 @@
 // Multimodal transaction extraction (Gemini REST + Structured JSON Output) with a deterministic fallback.
-import { toCents, normalizeOccurredAt, parseTags, bytesToBase64, nowIso, todayInTz, addDays, str, localParts } from './utils.js';
+import { toCents, normalizeOccurredAt, parseTags, bytesToBase64, nowIso, todayInTz, utcToday, addDays, str, localParts } from './utils.js';
 import { openApiKey } from './crypto.js';
 import { loadCurrencySettings, resolveSymbolCurrency } from './fx.js';
 
@@ -10,6 +10,15 @@ const GEMINI_TIMEOUT_MS = 30_000;
 
 export const DEFAULT_PRIMARY_MODEL = 'gemini-3.8-flash';
 export const DEFAULT_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_SERVER_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
+  'gemini-2.0-flash-lite',
+];
 const ERROR_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.6-flash'];
 const MS_HOUR = 3_600_000;
 const MS_DAY = 86_400_000;
@@ -19,18 +28,60 @@ export function aiDailyMax(env) {
   return Number.isNaN(n) ? 50 : Math.max(0, n);
 }
 
+export function serverAllowedModels(env) {
+  const raw = String((env && env.AI_SERVER_MODELS) || '').trim();
+  if (raw) {
+    const parsed = raw.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+    if (parsed.length) return [...new Set(parsed)];
+  }
+  const list = [...DEFAULT_SERVER_MODELS];
+  const configured = String((env && env.GEMINI_MODEL) || '').trim();
+  if (configured && !list.includes(configured)) list.unshift(configured);
+  return list;
+}
+
+export function isServerAllowedModel(env, model) {
+  if (!model) return true;
+  return serverAllowedModels(env).includes(model);
+}
+
+function defaultServerPrimaryModel(env) {
+  const allowed = serverAllowedModels(env);
+  const configured = String((env && env.GEMINI_MODEL) || '').trim();
+  if (configured && allowed.includes(configured)) return configured;
+  if (allowed.includes(DEFAULT_PRIMARY_MODEL)) return DEFAULT_PRIMARY_MODEL;
+  return allowed[0] || DEFAULT_PRIMARY_MODEL;
+}
+
 export async function loadAiSettings(env, userId) {
   return (await env.DB.prepare('SELECT * FROM user_ai_settings WHERE user_id = ?').bind(userId).first()) || null;
 }
 
-/** Merge a (possibly missing) settings row with env defaults. */
-export function effectiveSettings(env, row) {
+/** Merge a (possibly missing) settings row with env defaults. Enforces server caps when not using BYOK. */
+export function effectiveSettings(env, row, { keySource } = {}) {
+  const max = aiDailyMax(env);
+  const isUserKey = keySource !== undefined ? keySource === 'user' : !!(row && row.gemini_api_key_enc);
+  let primaryModel = (row && row.primary_model) || env.GEMINI_MODEL || DEFAULT_PRIMARY_MODEL;
+  let fallbackModel = row ? row.fallback_model || null : DEFAULT_FALLBACK_MODEL;
+  let quotaLimit = row ? row.quota_limit : max;
+  let fallbackQuotaLimit = row ? row.fallback_quota_limit : Math.min(50, max);
+
+  if (!isUserKey) {
+    const allowed = serverAllowedModels(env);
+    if (!allowed.includes(primaryModel)) primaryModel = defaultServerPrimaryModel(env);
+    if (fallbackModel && !allowed.includes(fallbackModel)) {
+      fallbackModel = allowed.includes(DEFAULT_FALLBACK_MODEL) ? DEFAULT_FALLBACK_MODEL : null;
+    }
+    quotaLimit = Math.min(Math.max(0, Number(quotaLimit) || 0), max);
+    fallbackQuotaLimit = Math.min(Math.max(0, Number(fallbackQuotaLimit) || 0), max);
+  }
+
   return {
-    primary_model: (row && row.primary_model) || env.GEMINI_MODEL || DEFAULT_PRIMARY_MODEL,
+    primary_model: primaryModel,
     primary_model_custom: !!(row && row.primary_model),
-    fallback_model: row ? row.fallback_model || null : DEFAULT_FALLBACK_MODEL,
-    quota_limit: row ? row.quota_limit : aiDailyMax(env),
-    fallback_quota_limit: row ? row.fallback_quota_limit : 50,
+    fallback_model: fallbackModel,
+    quota_limit: quotaLimit,
+    fallback_quota_limit: fallbackQuotaLimit,
     quota_action: row ? row.quota_action : 'stop',
     quota_reset_period: row ? row.quota_reset_period : 'daily',
     quota_reset_hour: row ? row.quota_reset_hour : 0,
@@ -42,7 +93,7 @@ export function effectiveSettings(env, row) {
 /** Active key: the user's own (decrypted) key, else the server default env.GEMINI_API_KEY. */
 export async function resolveActiveKey(env, row) {
   if (row && row.gemini_api_key_enc) {
-    const k = await openApiKey(env, row.gemini_api_key_enc);
+    const k = await openApiKey(env, row.gemini_api_key_enc, row.user_id);
     if (k) return { key: k, source: 'user' };
     console.log(JSON.stringify({ level: 'warn', msg: 'user api key not decryptable; using server key if any' }));
   }
@@ -99,26 +150,33 @@ export function computePeriod(cfg, now = new Date()) {
 /** Rich current-period usage + last 10 periods. Never exposes the key. */
 export async function getAiUsage(env, userId) {
   const row = await loadAiSettings(env, userId);
-  const eff = effectiveSettings(env, row);
+  const { source } = await resolveActiveKey(env, row);
+  const eff = effectiveSettings(env, row, { keySource: source });
   const period = computePeriod(eff);
-  const [cur, hist] = await env.DB.batch([
+  const [cur, hist, daily] = await env.DB.batch([
     env.DB.prepare('SELECT primary_used, fallback_used, last_model FROM ai_usage_periods WHERE period_key = ? AND user_id = ?').bind(period.period_key, userId),
     env.DB.prepare(
       'SELECT period_key, primary_used, fallback_used, last_model, updated_at FROM ai_usage_periods WHERE user_id = ? ORDER BY updated_at DESC LIMIT 10'
     ).bind(userId),
+    env.DB.prepare('SELECT used_requests FROM ai_usage_daily WHERE date_utc = ? AND user_id = ?').bind(utcToday(), userId),
   ]);
   const c = cur.results[0] || { primary_used: 0, fallback_used: 0, last_model: null };
-  const { source } = await resolveActiveKey(env, row);
+  const dailyUsed = daily.results[0] ? Number(daily.results[0].used_requests || 0) : 0;
+  const serverMax = aiDailyMax(env);
+  const periodRemaining = Math.max(0, eff.quota_limit - c.primary_used);
+  const remaining = source === 'server' ? Math.min(periodRemaining, Math.max(0, serverMax - dailyUsed)) : periodRemaining;
   return {
     period_key: period.period_key,
     period_started_at: period.started_at,
     next_reset_at: period.next_reset_at,
     used: c.primary_used,
     max: eff.quota_limit,
-    remaining: Math.max(0, eff.quota_limit - c.primary_used),
+    remaining,
     fallback_used: c.fallback_used,
     fallback_max: eff.fallback_quota_limit,
     fallback_remaining: Math.max(0, eff.fallback_quota_limit - c.fallback_used),
+    daily_server_used: dailyUsed,
+    daily_server_max: serverMax,
     last_model: c.last_model,
     primary_model: eff.primary_model,
     fallback_model: eff.fallback_model,
@@ -127,6 +185,17 @@ export async function getAiUsage(env, userId) {
     key_source: source,
     history: hist.results,
   };
+}
+
+/** Atomically enforce a hard UTC-daily cap when using the shared server GEMINI_API_KEY. */
+async function consumeDailyServerQuota(env, userId, limit) {
+  if (limit <= 0) return false;
+  const row = await env.DB.prepare(
+    `INSERT INTO ai_usage_daily (date_utc, user_id, used_requests, updated_at) VALUES (?, ?, 1, ?)
+     ON CONFLICT (date_utc, user_id) DO UPDATE SET used_requests = used_requests + 1, updated_at = excluded.updated_at
+     WHERE used_requests < ? RETURNING used_requests`
+  ).bind(utcToday(), userId, nowIso(), limit).first();
+  return !!row;
 }
 
 /** Atomically consume one request from the primary or fallback counter. False when the cap is reached. */
@@ -152,8 +221,8 @@ async function recordModelUsed(env, userId, periodKey, model) {
 /** "Test API Key": models.get with the active key + primary model. Does NOT consume quota. */
 export async function testGeminiConnection(env, user) {
   const row = await loadAiSettings(env, user.id);
-  const eff = effectiveSettings(env, row);
   const { key, source } = await resolveActiveKey(env, row);
+  const eff = effectiveSettings(env, row, { keySource: source });
   if (!key) return { ok: false, error: 'NO_KEY', message: '未配置 API Key。No API key configured.', key_source: null, model: eff.primary_model };
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 15_000);
@@ -309,6 +378,10 @@ const absCents = (v) => {
   return c === null ? null : Math.abs(c);
 };
 
+const MIN_RECEIPT_EXCHANGE_RATE = 1e-6;
+const MAX_RECEIPT_EXCHANGE_RATE = 1e6;
+const MAX_REWARD_UNITS = 1e9;
+
 /** Convert a raw model/fallback object into the internal cents-based shape. */
 export function normalizeParsed(raw, { tz, defaultCurrency, symbolMap = null }) {
   const cur = String(raw.currency || '').trim().toUpperCase();
@@ -334,17 +407,23 @@ export function normalizeParsed(raw, { tz, defaultCurrency, symbolMap = null }) 
     account_hint: str(raw.account_hint, 60),
     card_brand: str(raw.card_brand, 40)?.toLowerCase() || null,
     card_last4: /^\d{4}$/.test(last4) ? last4 : null,
-    reward_activity: (Array.isArray(raw.reward_activity) ? raw.reward_activity : []).slice(0, 20).map((event) => ({
-      reward_type: ['points', 'miles', 'cashback'].includes(event.reward_type) ? event.reward_type : 'points',
-      event_type: ['earned', 'redeemed', 'adjustment', 'settlement'].includes(event.event_type) ? event.event_type : 'earned',
-      program_name: str(event.program_name, 80),
-      units: event.units == null ? null : Number(event.units),
-      unit_name: str(event.unit_name, 24),
-      amount_cents: absCents(event.amount),
-    })).filter((event) => event.units === null || Number.isFinite(event.units)),
+    reward_activity: (Array.isArray(raw.reward_activity) ? raw.reward_activity : []).slice(0, 20).map((event) => {
+      const rawUnits = event.units == null ? null : Number(event.units);
+      const boundedUnits = rawUnits !== null && Number.isFinite(rawUnits) && rawUnits >= 0 && rawUnits <= MAX_REWARD_UNITS ? rawUnits : null;
+      const rawAmt = absCents(event.amount);
+      const boundedAmt = rawAmt !== null && rawAmt <= MAX_REWARD_UNITS ? rawAmt : null;
+      return {
+        reward_type: ['points', 'miles', 'cashback'].includes(event.reward_type) ? event.reward_type : 'points',
+        event_type: ['earned', 'redeemed', 'adjustment', 'settlement'].includes(event.event_type) ? event.event_type : 'earned',
+        program_name: str(event.program_name, 80),
+        units: boundedUnits,
+        unit_name: str(event.unit_name, 24),
+        amount_cents: boundedAmt,
+      };
+    }).filter((event) => event.units !== null || event.amount_cents !== null),
     settled_amount_cents: settledAmount,
     settled_currency: /^[A-Z]{3}$/.test(settledCode) ? settledCode : null,
-    receipt_exchange_rate: Number.isFinite(exchange) && exchange > 0 ? exchange : null,
+    receipt_exchange_rate: Number.isFinite(exchange) && exchange >= MIN_RECEIPT_EXCHANGE_RATE && exchange <= MAX_RECEIPT_EXCHANGE_RATE ? exchange : null,
     occurred_at: raw.occurred_at ? normalizeOccurredAt(raw.occurred_at, tz) : null,
     description: str(raw.description, 500),
     tags: parseTags(raw.tags),
@@ -537,8 +616,8 @@ export async function extractTransaction(env, user, { text, audio, file, categor
   });
 
   const row = await loadAiSettings(env, user.id);
-  const eff = effectiveSettings(env, row);
-  const { key } = await resolveActiveKey(env, row);
+  const { key, source } = await resolveActiveKey(env, row);
+  const eff = effectiveSettings(env, row, { keySource: source });
   if (!key) {
     return fallback({ code: 'AI_NOT_CONFIGURED', message: '未配置 Gemini API Key，已使用规则解析。Gemini not configured; used rule-based parser.' });
   }
@@ -566,6 +645,19 @@ export async function extractTransaction(env, user, { text, audio, file, categor
       next_reset_at: period.next_reset_at,
       message: `本周期 AI 额度已用尽，已使用规则解析；图片/语音请手动补全。下次刷新：${period.next_reset_at}。AI quota exhausted; used rule-based parser. Next reset: ${period.next_reset_at}.`,
     });
+  }
+  if (source === 'server') {
+    const allowed = serverAllowedModels(env);
+    models = models.filter((m) => allowed.includes(m));
+    if (!models.length) models = [defaultServerPrimaryModel(env)];
+    modelUsed = models[0];
+    if (!(await consumeDailyServerQuota(env, user.id, aiDailyMax(env)))) {
+      return fallback({
+        code: 'AI_QUOTA_EXCEEDED',
+        next_reset_at: period.next_reset_at,
+        message: `服务端共享 AI 每日上限已用尽，已使用规则解析。Server daily AI cap reached; used rule-based parser.`,
+      });
+    }
   }
   try {
     const { obj, model } = await callGemini(

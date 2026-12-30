@@ -78,9 +78,15 @@ jobs:
       - name: JS syntax check
         run: |
           set -euo pipefail
-          for f in src/*.js src/routes/*.js public/app.js public/sw.js public/xlsx-import.js; do
+          for f in src/*.js src/routes/*.js public/*.js scripts/*.mjs; do
             node --check "$f"
           done
+
+      - name: Run isolated local smoke tests
+        run: |
+          set -euo pipefail
+          npm install --no-save --no-package-lock --prefix /tmp/wrangler-ci wrangler@4
+          PATH="/tmp/wrangler-ci/node_modules/.bin:$PATH" bash scripts/run-smoke.sh
 
       - name: Build ephemeral wrangler.ci.toml from repository settings
         env:
@@ -94,10 +100,16 @@ jobs:
           ENTRA_CLIENT_ID: ${{ vars.ENTRA_CLIENT_ID || secrets.ENTRA_CLIENT_ID }}
           ENTRA_REDIRECT_URI: ${{ vars.ENTRA_REDIRECT_URI || secrets.ENTRA_REDIRECT_URI }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || secrets.GEMINI_MODEL }}
+          AI_SERVER_MODELS: ${{ vars.AI_SERVER_MODELS || secrets.AI_SERVER_MODELS }}
           STEPUP_PASSCODE_ENABLED: ${{ vars.STEPUP_PASSCODE_ENABLED || secrets.STEPUP_PASSCODE_ENABLED }}
           STEPUP_ENTRA_MFA_ENABLED: ${{ vars.STEPUP_ENTRA_MFA_ENABLED || secrets.STEPUP_ENTRA_MFA_ENABLED }}
           STEPUP_ENTRA_REQUIRE_MFA_CLAIM: ${{ vars.STEPUP_ENTRA_REQUIRE_MFA_CLAIM || secrets.STEPUP_ENTRA_REQUIRE_MFA_CLAIM }}
           STEPUP_TTL_SECONDS: ${{ vars.STEPUP_TTL_SECONDS || secrets.STEPUP_TTL_SECONDS }}
+          TOKEN_TTL_DAYS: ${{ vars.TOKEN_TTL_DAYS || secrets.TOKEN_TTL_DAYS }}
+          TOKEN_RENEW_WINDOW_DAYS: ${{ vars.TOKEN_RENEW_WINDOW_DAYS || secrets.TOKEN_RENEW_WINDOW_DAYS }}
+          SESSION_MAX_AGE_DAYS: ${{ vars.SESSION_MAX_AGE_DAYS || secrets.SESSION_MAX_AGE_DAYS }}
+          NOTIFYBOT_URL: ${{ vars.NOTIFYBOT_URL || secrets.NOTIFYBOT_URL }}
+          NOTIFYBOT_CHANNELS: ${{ vars.NOTIFYBOT_CHANNELS || secrets.NOTIFYBOT_CHANNELS }}
         run: |
           node --input-type=module <<'NODE'
           import { readFileSync, writeFileSync } from "node:fs";
@@ -159,10 +171,16 @@ jobs:
           replaceOrAppendVar("ENTRA_CLIENT_ID", process.env.ENTRA_CLIENT_ID);
           replaceOrAppendVar("ENTRA_REDIRECT_URI", process.env.ENTRA_REDIRECT_URI);
           replaceOrAppendVar("GEMINI_MODEL", process.env.GEMINI_MODEL);
+          replaceOrAppendVar("AI_SERVER_MODELS", process.env.AI_SERVER_MODELS);
           replaceOrAppendVar("STEPUP_PASSCODE_ENABLED", process.env.STEPUP_PASSCODE_ENABLED);
           replaceOrAppendVar("STEPUP_ENTRA_MFA_ENABLED", process.env.STEPUP_ENTRA_MFA_ENABLED);
           replaceOrAppendVar("STEPUP_ENTRA_REQUIRE_MFA_CLAIM", process.env.STEPUP_ENTRA_REQUIRE_MFA_CLAIM);
           replaceOrAppendVar("STEPUP_TTL_SECONDS", process.env.STEPUP_TTL_SECONDS);
+          replaceOrAppendVar("TOKEN_TTL_DAYS", process.env.TOKEN_TTL_DAYS);
+          replaceOrAppendVar("TOKEN_RENEW_WINDOW_DAYS", process.env.TOKEN_RENEW_WINDOW_DAYS);
+          replaceOrAppendVar("SESSION_MAX_AGE_DAYS", process.env.SESSION_MAX_AGE_DAYS);
+          replaceOrAppendVar("NOTIFYBOT_URL", process.env.NOTIFYBOT_URL);
+          replaceOrAppendVar("NOTIFYBOT_CHANNELS", process.env.NOTIFYBOT_CHANNELS);
 
           writeFileSync("wrangler.ci.toml", toml, "utf8");
           NODE
@@ -188,9 +206,12 @@ jobs:
           SETTINGS_ENCRYPTION_KEY: ${{ secrets.SETTINGS_ENCRYPTION_KEY }}
           SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
           ENTRA_CLIENT_SECRET: ${{ secrets.ENTRA_CLIENT_SECRET }}
+          NOTIFYBOT_WEBHOOK_SECRET: ${{ secrets.NOTIFYBOT_WEBHOOK_SECRET }}
+          NOTIFYBOT_CF_ACCESS_CLIENT_ID: ${{ secrets.NOTIFYBOT_CF_ACCESS_CLIENT_ID }}
+          NOTIFYBOT_CF_ACCESS_CLIENT_SECRET: ${{ secrets.NOTIFYBOT_CF_ACCESS_CLIENT_SECRET }}
         run: |
           set -euo pipefail
-          for name in GEMINI_API_KEY SETTINGS_ENCRYPTION_KEY SESSION_SECRET ENTRA_CLIENT_SECRET; do
+          for name in GEMINI_API_KEY SETTINGS_ENCRYPTION_KEY SESSION_SECRET ENTRA_CLIENT_SECRET NOTIFYBOT_WEBHOOK_SECRET NOTIFYBOT_CF_ACCESS_CLIENT_ID NOTIFYBOT_CF_ACCESS_CLIENT_SECRET; do
             val="${!name:-}"
             if [[ -n "$val" ]]; then
               printf '%s' "$val" | npx --yes wrangler@4 secret put "$name" --config wrangler.ci.toml

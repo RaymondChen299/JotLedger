@@ -1377,6 +1377,7 @@ async function viewSettings(view) {
     row('默认币种 / 时区', `${u.default_currency} · ${u.timezone}`),
     me.auth_mode === 'entra'
       ? h('div', { class: 'btnrow' }, h('button', { class: 'btn secondary', text: '退出登录', onclick: async () => {
+        OQ()?.clearOfflineQueue();
         await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
         OQ()?.setQueueUser(null);
         refreshQueueBanner();
@@ -1391,28 +1392,81 @@ async function viewSettings(view) {
   await currencySettingsCard(view);
   await aiSettingsCards(view, stepup);
 
-  const tokBox = h('div', { class: 'card' }, h('h2', { text: 'iOS 快捷指令 API Token' }),
+  const tokBox = h('div', { class: 'card' }, h('h2', { text: 'iOS 快捷指令 / 自动化 API Token' }),
+    h('p', { class: 'small muted', text: `默认有效期 ${tokens.default_ttl_days || 180} 天，临近到期（剩余 ≤ ${tokens.renew_window_days || 60} 天）可在快捷指令一键续期或在此轮换。` }),
     h('p', { class: 'small muted', text: `接口：POST ${location.origin}/api/ingest · Header: Authorization: Bearer <Token>` }));
+  const tokenListWrap = h('div', {});
   const reveal = h('div', {});
-  const active = tokens.tokens.filter((t) => !t.revoked_at);
-  for (const t of active) {
-    tokBox.append(h('div', { class: 'row between', style: 'margin-bottom:8px' },
-      h('div', { class: 'grow' }, h('div', { text: t.name }), h('div', { class: 'small muted', text: `创建 ${t.created_at.slice(0, 10)} · ${t.last_used_at ? `最近使用 ${t.last_used_at.slice(0, 10)}` : '未使用'}` })),
-      h('button', { class: 'btn small danger', text: '吊销', onclick: () => guard(async () => {
-        if (!confirm(`吊销 “${t.name}”？使用它的快捷指令将失效。`)) return;
-        await api(`/api/tokens/${t.id}`, { method: 'DELETE' }); render();
-      }) })));
-  }
-  if (!active.length) tokBox.append(h('p', { class: 'muted small', text: '暂无 Token' }));
-  const nameInput = h('input', { placeholder: 'Token 名称，如 Apple Pay 快捷指令', maxlength: 60 });
-  tokBox.append(field('新建 Token', nameInput), h('button', { class: 'btn block', text: '创建 Token', onclick: () => guard(async () => {
-    const r = await api('/api/tokens', { method: 'POST', body: { name: nameInput.value.trim() || 'iOS Shortcut' } });
+  const showNewToken = (r, heading) => {
     clear(reveal);
-    reveal.append(h('div', { class: 'notice', text: '请立即复制保存，之后将无法再次查看：' }),
+    const exp = r.expires_at ? ` · 有效期至 ${r.expires_at.slice(0, 10)}` : '';
+    reveal.append(
+      h('div', { class: 'notice ok', text: `${heading}${exp}。请立即复制保存，之后将无法再次查看：` }),
       h('div', { class: 'token', text: r.token }),
-      h('button', { class: 'btn secondary block', text: '复制', onclick: async () => {
+      h('button', { class: 'btn secondary block', text: '复制新 Token', onclick: async () => {
         try { await navigator.clipboard.writeText(r.token); toast('已复制'); } catch { toast('复制失败，请长按选择复制'); }
-      } }));
+      } }),
+    );
+  };
+  const tokenStatusBadge = (t) => {
+    if (t.status === 'revoked') return h('span', { class: 'badge gray', text: '已注销' });
+    if (t.status === 'expired') return h('span', { class: 'badge danger', text: '已过期' });
+    if (t.status === 'expiring_soon') return h('span', { class: 'badge', text: `剩余 ${t.days_remaining} 天 · 临期` });
+    return h('span', { class: 'badge ok', text: t.days_remaining != null ? `剩余 ${t.days_remaining} 天` : '有效' });
+  };
+  const renderTokenRows = (list) => {
+    clear(tokenListWrap);
+    const current = list.filter((t) => !t.revoked_at);
+    const revoked = list.filter((t) => !!t.revoked_at);
+    for (const t of current) {
+      const meta = [
+        `创建 ${t.created_at.slice(0, 10)}`,
+        t.expires_at ? `到期 ${t.expires_at.slice(0, 10)}` : null,
+        t.last_used_at ? `最近使用 ${t.last_used_at.slice(0, 10)}` : '未使用',
+      ].filter(Boolean).join(' · ');
+      tokenListWrap.append(h('div', { class: 'row between', style: 'margin-bottom:10px;align-items:flex-start' },
+        h('div', { class: 'grow' },
+          h('div', {}, h('span', { text: t.name }), tokenStatusBadge(t)),
+          h('div', { class: 'small muted', text: meta })),
+        h('div', { class: 'row', style: 'gap:6px;flex:none' },
+          h('button', { class: 'btn small secondary', text: '轮换', onclick: () => guard(async () => {
+            if (!confirm(`轮换 “${t.name}”？旧 Token 将立即失效，并生成新的 180 天 Token。`)) return;
+            await withStepUp(stepup, '轮换 API Token', async (extra) => {
+              const r = await api(`/api/tokens/${t.id}/rotate`, { method: 'POST', body: extra });
+              showNewToken(r, `已轮换 “${r.name}”`);
+              const refreshed = await api('/api/tokens');
+              renderTokenRows(refreshed.tokens);
+              toast('Token 已轮换');
+            });
+          }) }),
+          h('button', { class: 'btn small danger', text: '注销', onclick: () => guard(async () => {
+            if (!confirm(`注销 “${t.name}”？使用它的快捷指令或脚本将立即失效。`)) return;
+            await api(`/api/tokens/${t.id}`, { method: 'DELETE' });
+            const refreshed = await api('/api/tokens');
+            renderTokenRows(refreshed.tokens);
+            toast('Token 已注销');
+          }) }))));
+    }
+    if (!current.length) tokenListWrap.append(h('p', { class: 'muted small', text: '暂无有效 Token' }));
+    if (revoked.length) {
+      const det = h('details', { class: 'more' }, h('summary', { text: `最近已注销 Token（${revoked.length}）` }));
+      for (const t of revoked.slice(0, 10)) {
+        det.append(h('div', { class: 'small muted', style: 'margin-bottom:4px', text: `${t.name} · 创建 ${t.created_at.slice(0, 10)} · 注销 ${t.revoked_at.slice(0, 10)}` }));
+      }
+      tokenListWrap.append(det);
+    }
+  };
+  renderTokenRows(tokens.tokens);
+  const nameInput = h('input', { placeholder: 'Token 名称，如 Apple Pay 快捷指令', maxlength: 60 });
+  tokBox.append(tokenListWrap, field('新建 Token', nameInput), h('button', { class: 'btn block', text: '创建 Token', onclick: () => guard(async () => {
+    await withStepUp(stepup, '创建 API Token', async (extra) => {
+      const r = await api('/api/tokens', { method: 'POST', body: { name: nameInput.value.trim() || 'iOS Shortcut', ...extra } });
+      nameInput.value = '';
+      showNewToken(r, `已创建 “${r.name}”`);
+      const refreshed = await api('/api/tokens');
+      renderTokenRows(refreshed.tokens);
+      toast('Token 已创建');
+    });
   }) }), reveal);
   view.append(tokBox);
   view.append(dangerCard(stepup));
@@ -1483,7 +1537,7 @@ async function downloadFrom(path, opts, fallbackName) {
   if (!res.ok) {
     let d = null;
     try { d = await res.json(); } catch { /* non-JSON */ }
-    throw new Error((d && d.error) || res.statusText);
+    throw new ApiError((d && d.error) || res.statusText, res.status, d);
   }
   const m = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '');
   const blob = await res.blob();
@@ -1953,7 +2007,7 @@ function stepUpCard(stepup) {
   }
   box.append(row('当前验证状态', active
     ? `已通过（${stepUpMethodLabel(stepup.stepup_method)} · 有效期至 ${fmtUtc(stepup.stepup_expires_at)}）`
-    : '未验证（清空数据、导入/导出保险库、修改 AI 密钥时触发）'));
+    : '未验证（清空数据、导入/导出数据库与保险库、创建/轮换 Token、修改 AI 密钥时触发）'));
   if (stepup.passcode_enabled) {
     box.append(row('个人二步密码', stepup.passcode_configured ? '已设置' : '未设置（请先配置）'));
     if (stepup.entra_mfa_enabled && !stepup.passcode_configured && !(active && stepup.stepup_method === 'entra_mfa')) {
@@ -2150,7 +2204,16 @@ async function aiSettingsCards(view, stepup) {
     h('p', { class: 'small muted', text: '账户、分类树、返现 / 积分、卡号识别项、账单、明细、小票指针、周期规则、预算与 AI 用量。小票图片文件本身在 R2，不在备份内。' }),
     h('div', { class: 'btnrow' },
       h('button', { class: 'btn secondary', text: '导出数据库', onclick: () => guard(async () => {
-        await downloadFrom('/api/export/database', {}, 'jotledger-db.json'); toast('已导出');
+        await withStepUp(stepup, '导出数据库备份', async (extra) => {
+          if (extra.stepup_passcode) {
+            const v = await api('/api/auth/stepup/verify', { method: 'POST', body: { passcode: extra.stepup_passcode } });
+            stepup.stepup_active = true;
+            stepup.stepup_method = v.method || 'passcode';
+            stepup.stepup_expires_at = v.expires_at;
+          }
+          await downloadFrom('/api/export/database', {}, 'jotledger-db.json');
+          toast('已导出');
+        });
       }) }),
       h('button', { class: 'btn secondary', text: '导入恢复', onclick: () => pickJsonFile(async (obj) => {
         const preview = await api('/api/import/database', { method: 'POST', body: { ...obj, preview: true } });
@@ -2166,10 +2229,12 @@ async function aiSettingsCards(view, stepup) {
           h('button', { class: 'btn block', text: '确认导入数据库备份', onclick: () => guard(async () => {
             if (!confirm('导入会按你的账户选择恢复分类、奖励设置和账单；同 ID 记录会更新，不会删除已有数据。继续？')) return;
             const account_map = Object.fromEntries([...controls].map(([id, control]) => [id, control.value]));
-            const r = await api('/api/import/database', { method: 'POST', body: { ...obj, account_map } });
-            const imported = Object.values(r.imported).filter((n) => Number.isFinite(n)).reduce((a, b) => a + b, 0);
-            const skipped = r.imported.skipped || {};
-            toast(`已导入 ${imported} 行，跳过 ${Number(skipped.transactions || 0) + Number(skipped.receipts || 0)} 项`); closeDrawer(); render();
+            await withStepUp(stepup, '导入数据库备份', async (extra) => {
+              const r = await api('/api/import/database', { method: 'POST', body: { ...obj, account_map, ...extra } });
+              const imported = Object.values(r.imported).filter((n) => Number.isFinite(n)).reduce((a, b) => a + b, 0);
+              const skipped = r.imported.skipped || {};
+              toast(`已导入 ${imported} 行，跳过 ${Number(skipped.transactions || 0) + Number(skipped.receipts || 0)} 项`); closeDrawer(); render();
+            });
           }) })));
       }) })),
     h('h3', { class: 'small', style: 'margin-top:16px', text: '② 个人数据与密钥保险库' }),

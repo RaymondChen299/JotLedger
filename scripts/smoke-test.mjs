@@ -1,5 +1,11 @@
 // Smoke tests against an ISOLATED local wrangler dev instance (see scripts/run-smoke.sh). Zero dependencies.
 import { readFileSync } from 'node:fs';
+import { createHmac } from 'node:crypto';
+import { sendNotify, signNotifyPayload } from '../src/notify.js';
+import { encryptAtRest, decryptAtRest, sealApiKey, openApiKey } from '../src/crypto.js';
+import { signSessionCookieValue, verifySessionCookieValue, authenticate, handleAuthRoutes } from '../src/auth.js';
+import { normalizeParsed } from '../src/ai.js';
+import { recognizedRewardStmts } from '../src/routes/rewards.js';
 
 const BASE = process.env.SMOKE_BASE;
 if (!BASE || !/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(BASE)) throw new Error('SMOKE_BASE must be a local dev URL');
@@ -32,8 +38,9 @@ async function tool(token, name, args = {}) {
 // ---- setup (browser-session style, single-user mode) ----
 const checking = (await http('/api/accounts', { method: 'POST', body: { name: 'Smoke Checking', type: 'checking', balance: '1000.00' } })).data.account;
 const savings = (await http('/api/accounts', { method: 'POST', body: { name: 'Smoke Savings', type: 'savings', balance: '500.00' } })).data.account;
-const T = (await http('/api/tokens', { method: 'POST', body: { name: 'smoke' } })).data.token;
-ok(!!T && T.startsWith('jgz_'), 'setup: accounts and API token created');
+const rTokInit = await http('/api/tokens', { method: 'POST', body: { name: 'smoke' } });
+const T = rTokInit.data.token;
+ok(!!T && T.startsWith('jgz_') && !!rTokInit.data.expires_at && rTokInit.data.days_remaining === 180, 'setup: accounts and 180-day API token created');
 const balance = async (id) => (await http('/api/accounts')).data.accounts.find((a) => a.id === id).balance_cents;
 const txCount = async () => (await http('/api/transactions?limit=1')).data.total;
 
@@ -143,9 +150,9 @@ const OQ = await import(`data:text/javascript;base64,${Buffer.from(readFileSync(
 const mem = new Map();
 OQ.setQueueStorage({ getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)), removeItem: (k) => mem.delete(k) });
 OQ.setQueueUser('user-a');
-const q1 = OQ.enqueueOfflineItem({ endpoint: '/api/ingest', body: { text: 'coffee 3.00', api_token: 'jgz_leak', Authorization: 'x', meta: { nested_secret: 's3cr3t' } }, label: 'coffee' });
+const q1 = OQ.enqueueOfflineItem({ endpoint: '/api/ingest', body: { text: 'coffee 3.00', api_token: 'jgz_leak', Authorization: 'x', passcode: 'p1', current_passcode: 'p2', new_passcode: 'p3', meta: { nested_secret: 's3cr3t', stepup_passcode: 'p4' } }, label: 'coffee' });
 ok(q1.item.idempotency_key.startsWith('offline:') && !q1.duplicate, '8) enqueue auto-generates offline:<uuid> key');
-ok(!/jgz_leak|Authorization|s3cr3t/.test(mem.get(`${OQ.QUEUE_KEY}:user-a`)), '8) top-level and nested secrets stripped from stored queue');
+ok(!/jgz_leak|Authorization|s3cr3t|passcode|\bp1\b|\bp2\b|\bp3\b|\bp4\b/.test(mem.get(`${OQ.QUEUE_KEY}:user-a`)), '8) top-level and nested secrets/passcodes stripped from stored queue');
 OQ.setQueueUser('user-b');
 ok(OQ.listOfflineQueue().length === 0, '8) queue isolated per user_id');
 OQ.setQueueUser('user-a');
@@ -257,6 +264,216 @@ r = await http(`/api/export/csv?month=${month}&reimbursement_run_id=${rid}`);
 ok(r.status === 200 && /reimbursable,reimbursement_status,reimbursement_run_id,reimbursement_confirmation_source,reimbursement_confirmed_at/.test(r.text.split('\r\n')[0]) && r.text.includes(',1,reimbursed,') && r.text.includes(',1,submitted,'), '10) CSV has reimbursement columns');
 ok(r.text.includes("'=Submit B"), '10) CSV still sanitizes formulas');
 
+// 11. H1 Bearer allowlist, token 180-day lifecycle, rotate, revoke, self-renewal & Notifybot signing
+ok((await http(`/api/export/csv?month=${month}`, { token: T })).status === 403, '11) H1: Bearer token blocked on GET /api/export/csv (403)');
+ok((await http('/api/accounts', { method: 'POST', token: T, body: { name: 'TokAcc', type: 'cash' } })).status === 403, '11) H1: Bearer token blocked on POST /api/accounts (403)');
+ok((await http(`/api/transactions/${subIds[0]}`, { method: 'PUT', token: T, body: { merchant: 'Hack' } })).status === 403, '11) H1: Bearer token blocked on PUT /api/transactions/:id (403)');
+ok((await http(`/api/transactions/${subIds[0]}`, { method: 'DELETE', token: T })).status === 403, '11) H1: Bearer token blocked on DELETE /api/transactions/:id (403)');
+ok((await http('/api/receipts/00000000-0000-0000-0000-000000000000', { method: 'GET', token: T })).status === 403, '11) H1: Bearer token blocked on GET /api/receipts/:id (403)');
+ok((await http('/api/receipts/00000000-0000-0000-0000-000000000000', { method: 'DELETE', token: T })).status === 403, '11) H1: Bearer token blocked on DELETE /api/receipts/:id (403)');
+ok((await http('/api/export/database', { token: T })).status === 403, '11) H1: Bearer token blocked on GET /api/export/database (403)');
+ok((await http('/api/tokens', { token: T })).status === 403, '11) H1: Bearer token blocked on GET /api/tokens (403)');
+ok((await http('/api/accounts', { token: T })).status === 200, '11) H1: Bearer token allowed on GET /api/accounts');
+ok((await http('/api/ai/usage', { token: T })).status === 200, '11) H1: Bearer token allowed on GET /api/ai/usage');
+ok((await http('/api/auth/me', { token: T })).status === 200, '11) H1: Bearer token allowed on GET /api/auth/me');
+r = await http('/api/ingest', { method: 'POST', token: T, body: { merchant: 'Token Ingest Cafe', amount: '5.50', account_id: checking.id, idempotency_key: 'smoke-tok-ingest-1' } });
+ok((r.status === 200 || r.status === 201) && !!r.data.transaction, '11) H1: Bearer token allowed on POST /api/ingest');
+r = await http('/api/reimbursements/import', { method: 'POST', token: T, body: { source: 'smoke-tok', run_id: 'smoke-tok-run', items: [{ external_ref: 'tok-reimb-1', amount: '6.00', merchant: 'Tok Reimb' }] } });
+ok((r.status === 200 || r.status === 201) && r.data.results?.length === 1, '11) H1: Bearer token allowed on POST /api/reimbursements/import');
+const tokReimbId = r.data.results[0].transaction_id;
+ok((await http('/api/reimbursements/confirm', { method: 'POST', token: T, body: { confirmation_source: 'auto_callback', transaction_ids: [tokReimbId] } })).status === 200, '11) H1: Bearer token allowed on POST /api/reimbursements/confirm');
+
+// Token lifecycle: current info, renewal window enforcement, short-TTL self-renewal, panel rotate, revoke
+r = await http('/api/tokens/current', { token: T });
+ok(r.status === 200 && r.data.id === rTokInit.data.id && r.data.days_remaining === 180 && r.data.renewable === false && r.data.renew_window_days === 60, '11) GET /api/tokens/current returns 180-day metadata (not yet renewable)');
+r = await http('/api/tokens/renew', { method: 'POST', token: T });
+ok(r.status === 400 && r.data.renewable === false && r.data.days_remaining === 180 && r.data.renew_window_days === 60, '11) POST /api/tokens/renew rejected (400) outside 60-day window');
+
+const shortRes = await http('/api/tokens', { method: 'POST', body: { name: 'short-shortcut', ttl_days: 30 } });
+ok(shortRes.status === 201 && shortRes.data.days_remaining === 30, '11) short 30-day token created');
+const tokenList = (await http('/api/tokens')).data.tokens;
+const shortEntry = tokenList.find((x) => x.id === shortRes.data.id);
+ok(shortEntry && shortEntry.status === 'expiring_soon' && shortEntry.days_remaining === 30 && shortEntry.reminder_stage === 0, '11) GET /api/tokens shows expiring_soon status for 30-day token');
+r = await http('/api/tokens/current', { token: shortRes.data.token });
+ok(r.status === 200 && r.data.renewable === true && r.data.days_remaining === 30, '11) short token reports renewable:true');
+const renewedRes = await http('/api/tokens/renew', { method: 'POST', token: shortRes.data.token });
+ok(renewedRes.status === 200 && renewedRes.data.token?.startsWith('jgz_') && renewedRes.data.replaced_token_id === shortRes.data.id && renewedRes.data.days_remaining === 180, '11) POST /api/tokens/renew succeeds within 60-day window and issues 180-day token');
+ok((await http('/api/tokens/current', { token: shortRes.data.token })).status === 401, '11) old token revoked immediately after self-renewal (401)');
+r = await http('/api/tokens/current', { token: renewedRes.data.token });
+ok(r.status === 200 && r.data.id === renewedRes.data.id && r.data.renewable === false, '11) renewed token is active with fresh 180-day TTL');
+
+const rotatedRes = await http(`/api/tokens/${renewedRes.data.id}/rotate`, { method: 'POST', body: {} });
+ok(rotatedRes.status === 200 && rotatedRes.data.token?.startsWith('jgz_') && rotatedRes.data.replaced_token_id === renewedRes.data.id && rotatedRes.data.days_remaining === 180, '11) POST /api/tokens/:id/rotate issues replacement 180-day token');
+ok((await http('/api/tokens/current', { token: renewedRes.data.token })).status === 401, '11) previous token revoked after panel rotate (401)');
+ok((await http('/api/tokens/current', { token: rotatedRes.data.token })).status === 200, '11) rotated token works immediately');
+
+r = await http(`/api/tokens/${rotatedRes.data.id}`, { method: 'DELETE' });
+ok(r.status === 200 && r.data.ok === true, '11) DELETE /api/tokens/:id revokes token');
+ok((await http('/api/tokens/current', { token: rotatedRes.data.token })).status === 401, '11) revoked token rejected (401)');
+const afterRevoke = (await http('/api/tokens')).data.tokens.find((x) => x.id === rotatedRes.data.id);
+ok(afterRevoke && afterRevoke.status === 'revoked', '11) GET /api/tokens reports revoked status');
+
+// Notifybot client (offline unit check)
+const notifySkip = await sendNotify({}, { title: 'Test', content: 'Body' });
+ok(notifySkip.ok === false && notifySkip.skipped === true && notifySkip.reason === 'not_configured', '11) Notifybot skips cleanly when unconfigured');
+const sigGot = await signNotifyPayload('unit-secret', '1700000000', '{"title":"hi"}');
+const sigExp = createHmac('sha256', 'unit-secret').update('1700000000.{"title":"hi"}').digest('hex');
+ok(sigGot === sigExp, '11) Notifybot Web Crypto HMAC-SHA256 matches canonical digest');
+
+// 12. Step 2: H2 server AI quota ceiling & model allowlist, usage preservation, M5 multipart caps
+r = await http('/api/settings/ai', { method: 'PUT', body: { primary_model: 'gemini-2.5-pro' } });
+ok(r.status === 400, '12) H2: disallowed primary_model (gemini-2.5-pro) rejected without BYOK (400)');
+r = await http('/api/settings/ai', { method: 'PUT', body: { fallback_model: 'gemini-4-hydrogen' } });
+ok(r.status === 400, '12) H2: disallowed fallback_model rejected without BYOK (400)');
+r = await http('/api/settings/ai', { method: 'PUT', body: { primary_model: 'gemini-2.5-flash', quota_limit: 999999, fallback_quota_limit: 999999 } });
+ok(r.status === 200 && r.data.settings.primary_model === 'gemini-2.5-flash' && r.data.settings.quota_limit === 50 && r.data.settings.fallback_quota_limit === 50, '12) H2: allowed server model accepted and quota_limit/fallback_quota_limit clamped to aiDailyMax (50)');
+r = await http('/api/settings/ai', { method: 'PUT', body: { gemini_api_key: 'AIzaSmokeByokTestKey1234567890', primary_model: 'gemini-2.5-pro', quota_limit: 200 } });
+ok(r.status === 200 && r.data.settings.has_user_key === true && r.data.settings.primary_model === 'gemini-2.5-pro' && r.data.settings.quota_limit === 200, '12) H2: BYOK allows custom model and higher quota_limit');
+r = await http('/api/settings/ai', { method: 'PUT', body: { clear_api_key: true } });
+ok(r.status === 200 && r.data.settings.has_user_key === false && r.data.settings.primary_model !== 'gemini-2.5-pro' && r.data.settings.quota_limit <= 50, '12) H2: clearing BYOK sanitizes model back to allowlist and clamps quota_limit');
+r = await http('/api/import/database', { method: 'POST', body: {
+  format: 'jotledger-db-v1',
+  ai_usage_periods: [{ period_key: 'daily:2026-12-27T00', user_id: 'smoke', primary_used: 0, fallback_used: 0, last_model: 'x', updated_at: new Date().toISOString() }],
+  ai_usage_daily: [{ date_utc: '2026-12-27', user_id: 'smoke', used_requests: 0, updated_at: new Date().toISOString() }],
+} });
+ok(r.status === 200 && r.data.imported.ai_usage_periods === 0 && r.data.imported.ai_usage_daily === 0, '12) H2: DB import never overwrites ai_usage_periods / ai_usage_daily');
+
+// M5: multipart file count (>2 -> 400) and size cap (>10MB -> 413)
+{
+  const fd3 = new FormData();
+  fd3.append('image', new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }), 'a.png');
+  fd3.append('file', new Blob([new Uint8Array([4, 5, 6])], { type: 'image/png' }), 'b.png');
+  fd3.append('audio', new Blob([new Uint8Array([7, 8, 9])], { type: 'audio/mp4' }), 'c.m4a');
+  const res3 = await fetch(`${BASE}/api/ingest`, { method: 'POST', headers: { Origin: BASE }, body: fd3 });
+  ok(res3.status === 400, '12) M5: multipart upload with >2 files rejected (400)');
+
+  const fdBig = new FormData();
+  fdBig.append('image', new Blob([new Uint8Array(10 * 1024 * 1024 + 1024)], { type: 'image/png' }), 'big.png');
+  const resBig = await fetch(`${BASE}/api/ingest`, { method: 'POST', headers: { Origin: BASE }, body: fdBig });
+  ok(resBig.status === 413, '12) M5: oversized multipart upload (>10 MB) rejected (413)');
+}
+
+// 13. Step 3: M1 enc:v2 AAD & fail-closed, M2 logout CSRF, M3 orig_iat 30d cap & session_version revocation
+{
+  const encEnv = { AUTH_MODE: 'access', SETTINGS_ENCRYPTION_KEY: 'test-encryption-key-at-least-16' };
+  const sealedV2 = await sealApiKey(encEnv, 'AIzaSecretKeyForUserA', 'user-a');
+  ok(sealedV2.startsWith('enc:v2:'), '13) M1: sealApiKey emits enc:v2 with userId AAD');
+  ok((await openApiKey(encEnv, sealedV2, 'user-a')) === 'AIzaSecretKeyForUserA', '13) M1: enc:v2 decrypts with matching userId AAD');
+  ok((await openApiKey(encEnv, sealedV2, 'user-b')) === null, '13) M1: enc:v2 rejects mismatched userId AAD');
+  const legacyV1 = await encryptAtRest('AIzaLegacyV1Key', encEnv.SETTINGS_ENCRYPTION_KEY);
+  ok(legacyV1.startsWith('enc:v1:') && (await openApiKey(encEnv, legacyV1, 'user-a')) === 'AIzaLegacyV1Key', '13) M1: legacy enc:v1 remains decryptable');
+  let accessFailed = false;
+  try { await sealApiKey({ AUTH_MODE: 'access' }, 'AIzaNoKey', 'user-a'); } catch { accessFailed = true; }
+  ok(accessFailed, '13) M1: access mode without encryption key fails closed (throws)');
+  let entraFailed = false;
+  try { await sealApiKey({ AUTH_MODE: 'entra', SETTINGS_ENCRYPTION_KEY: 'short' }, 'AIzaShort', 'user-a'); } catch { entraFailed = true; }
+  ok(entraFailed, '13) M1: entra mode with <16-char key fails closed (throws)');
+  ok((await sealApiKey({ AUTH_MODE: 'single' }, 'AIzaDevPlain', 'user-a')) === 'plain:AIzaDevPlain', '13) M1: single mode retains dev plain: fallback');
+}
+
+// M2: live HTTP logout CSRF checks
+{
+  const rGet = await http('/api/auth/logout', { method: 'GET' });
+  ok(rGet.status === 405 && rGet.headers.get('allow') === 'POST', '13) M2: GET /api/auth/logout -> 405 with Allow: POST');
+  const rDel = await http('/api/auth/logout', { method: 'DELETE' });
+  ok(rDel.status === 405 && rDel.headers.get('allow') === 'POST', '13) M2: DELETE /api/auth/logout -> 405 with Allow: POST');
+  const rBadOrigin = await fetch(`${BASE}/api/auth/logout`, { method: 'POST', headers: { Origin: 'https://evil.example.com' } });
+  ok(rBadOrigin.status === 403, '13) M2: POST /api/auth/logout with cross-origin Origin -> 403');
+  const rTokLogout = await http('/api/auth/logout', { method: 'POST', token: T });
+  ok(rTokLogout.status === 403, '13) M2: POST /api/auth/logout rejects Bearer token (403)');
+  const rGoodLogout = await fetch(`${BASE}/api/auth/logout`, { method: 'POST', headers: { Origin: BASE } });
+  const setCookie = rGoodLogout.headers.get('set-cookie') || '';
+  ok(rGoodLogout.status === 200 && /jgz_session=.*Max-Age=0/i.test(setCookie) && /jgz_stepup=.*Max-Age=0/i.test(setCookie), '13) M2: same-origin POST /api/auth/logout -> 200 and clears session & stepup cookies');
+}
+
+// M3: absolute 30-day orig_iat cap & server-side session_version revocation
+{
+  const mockUser = { id: 'entra_u1', email: 'u1@example.com', display_name: 'U1', auth_provider: 'entra', default_currency: 'CAD', timezone: 'UTC', session_version: 1 };
+  const mockDb = {
+    prepare(sql) {
+      return {
+        bind(...args) {
+          return {
+            async first() {
+              if (/SELECT \* FROM users WHERE id = \?/i.test(sql) && args[0] === mockUser.id) return { ...mockUser };
+              return null;
+            },
+            async run() {
+              if (/UPDATE users SET session_version/i.test(sql) && args[1] === mockUser.id) {
+                mockUser.session_version += 1;
+                return { meta: { changes: 1 } };
+              }
+              return { meta: { changes: 0 } };
+            },
+          };
+        },
+      };
+    },
+  };
+  const entraEnv = { AUTH_MODE: 'entra', SESSION_SECRET: 'entra-test-session-secret-0123456789', DB: mockDb };
+  const nowSec = Math.floor(Date.now() / 1000);
+  const validTok = await signSessionCookieValue(entraEnv, { uid: mockUser.id, sv: 1, origIat: nowSec, now: nowSec });
+  const verified = await verifySessionCookieValue(entraEnv, validTok, nowSec + 60);
+  ok(verified && verified.uid === mockUser.id && verified.sv === 1 && verified.orig_iat === nowSec, '13) M3: signed jgz_session carries orig_iat & sv');
+  const expiredAbsTok = await signSessionCookieValue(entraEnv, { uid: mockUser.id, sv: 1, origIat: nowSec - 29 * 86400, now: nowSec });
+  ok((await verifySessionCookieValue(entraEnv, expiredAbsTok, nowSec + 2 * 86400)) === null, '13) M3: session rejected once now - orig_iat > 30 days');
+  const reqValid = new Request('https://ledger.example.com/api/auth/me', { headers: { Cookie: `jgz_session=${validTok}` } });
+  const authOk = await authenticate(reqValid, entraEnv);
+  ok(authOk && authOk.via === 'session' && authOk.user.id === mockUser.id, '13) M3: valid jgz_session authenticates when sv matches');
+  const logoutReq = new Request('https://ledger.example.com/api/auth/logout', {
+    method: 'POST',
+    headers: { Origin: 'https://ledger.example.com', Cookie: `jgz_session=${validTok}` },
+  });
+  const logoutRes = await handleAuthRoutes(logoutReq, entraEnv, new URL(logoutReq.url));
+  ok(logoutRes && logoutRes.status === 200 && mockUser.session_version === 2, '13) M3: POST /api/auth/logout increments users.session_version');
+  const authAfterLogout = await authenticate(reqValid, entraEnv);
+  ok(authAfterLogout === null, '13) M3: old jgz_session cookie rejected immediately after logout (sv mismatch)');
+  const meAfterLogout = await handleAuthRoutes(reqValid, entraEnv, new URL(reqValid.url));
+  ok(meAfterLogout && /jgz_session=.*Max-Age=0/i.test(meAfterLogout.headers.get('set-cookie') || ''), '13) M3: rejected jgz_session cookie is cleared via Set-Cookie Max-Age=0');
+}
+
+// 14. Step 4: M4 AI reward bounds & estimated status, M7 cooldown 429, L1 receipt import validation, L3 Object.hasOwn
+{
+  const normBad = normalizeParsed({
+    kind: 'expense', merchant: 'Test', amount: 10, currency: 'USD',
+    receipt_exchange_rate: 1e9,
+    reward_activity: [
+      { reward_type: 'points', event_type: 'earned', units: -10 },
+      { reward_type: 'points', event_type: 'earned', units: 2e9 },
+      { reward_type: 'points', event_type: 'earned', units: 500, unit_name: 'pts' },
+    ],
+  }, { tz: 'UTC', defaultCurrency: 'CAD' });
+  ok(normBad.receipt_exchange_rate === null, '14) M4: out-of-range receipt_exchange_rate (>1e6) normalized to null');
+  const normTiny = normalizeParsed({ kind: 'expense', merchant: 'Test', amount: 10, currency: 'USD', receipt_exchange_rate: 1e-9 }, { tz: 'UTC', defaultCurrency: 'CAD' });
+  ok(normTiny.receipt_exchange_rate === null, '14) M4: out-of-range receipt_exchange_rate (<1e-6) normalized to null');
+  const normOk = normalizeParsed({ kind: 'expense', merchant: 'Test', amount: 10, currency: 'USD', receipt_exchange_rate: 1.35 }, { tz: 'UTC', defaultCurrency: 'CAD' });
+  ok(normOk.receipt_exchange_rate === 1.35, '14) M4: valid receipt_exchange_rate preserved');
+  ok(normBad.reward_activity.length === 1 && normBad.reward_activity[0].units === 500, '14) M4: negative and >1e9 reward units filtered out; valid units kept');
+  let capturedSql = '';
+  const stubEnv = { DB: { prepare(sql) { capturedSql = sql; return { bind: () => ({ sql }) }; } } };
+  recognizedRewardStmts(stubEnv, { id: 'u1' }, 'tx1', { account_id: 'a1', occurred_at: '2026-12-27T00:00:00' }, normBad.reward_activity, new Date().toISOString());
+  ok(/'estimated'/.test(capturedSql) && !/'posted'/.test(capturedSql), '14) M4: AI-extracted reward events stored as estimated (never posted)');
+
+  // M7: per-user cooldown on /api/settings/ai/test
+  const test1 = await http('/api/settings/ai/test', { method: 'POST' });
+  const test2 = await http('/api/settings/ai/test', { method: 'POST' });
+  ok(test1.status === 200 && test2.status === 429 && Number(test2.headers.get('retry-after')) >= 1, '14) M7: /api/settings/ai/test enforces per-user cooldown (429 + Retry-After)');
+
+  // L1 & L3: receipt MIME/URI/path traversal validation & prototype-safe account_map
+  const now = new Date().toISOString();
+  const rImp = await http('/api/import/database', { method: 'POST', body: {
+    format: 'jotledger-db-v1',
+    accounts: [{ id: 'toString', name: 'Proto Safe', type: 'cash', currency: 'CAD', balance_cents: 0, is_default: 0, archived: 0, created_at: now, updated_at: now }],
+    receipts: [
+      { id: 'rcpt-bad-mime', transaction_id: null, storage_type: 'r2', storage_key: 'smoke/2026/12/x.html', mime_type: 'text/html', created_at: now },
+      { id: 'rcpt-bad-uri', transaction_id: null, storage_type: 'external_url', storage_key: 'javascript:alert(1)', mime_type: null, created_at: now },
+      { id: 'rcpt-bad-trav', transaction_id: null, storage_type: 'r2', storage_key: 'smoke/../other/x.jpg', mime_type: 'image/jpeg', created_at: now },
+      { id: 'rcpt-good', transaction_id: null, storage_type: 'r2', storage_key: 'smoke/2026/12/ok.jpg', mime_type: 'image/jpeg', created_at: now },
+    ],
+  } });
+  ok(rImp.status === 200 && rImp.data.imported.receipts === 1 && rImp.data.imported.skipped.receipts === 3, '14) L1 & L3: importLedger skips invalid MIME/URI/traversal receipts and handles prototype keys safely');
+}
+
 // 9. account data wipe (last: destructive, ephemeral DB only)
 r = await http('/api/settings/stepup');
 ok(r.status === 200 && r.data.stepup.stepup_required === false && r.data.stepup.passcode_enabled === false, '9) default mode keeps stepup disabled (DELETE_MY_DATA compatible)');
@@ -265,7 +482,7 @@ ok((await http('/api/settings/wipe', { method: 'POST', body: {} })).status === 4
 ok((await http('/api/settings/wipe', { method: 'POST', body: { confirm: 'yes' } })).status === 400, '9) wipe with wrong confirm -> 400');
 ok((await txCount()) > 0, '9) data exists before wipe');
 r = await http('/api/settings/wipe', { method: 'POST', body: { confirm: 'DELETE_MY_DATA', include_ai_settings: true } });
-ok(r.status === 200 && r.data.ok === true, '9) wipe with DELETE_MY_DATA -> 200');
+ok(r.status === 200 && r.data.ok === true && !r.data.wiped.includes('ai_usage_periods') && !r.data.wiped.includes('ai_usage_daily'), '9) wipe with DELETE_MY_DATA -> 200 (preserves ai_usage tables)');
 ok((await http('/api/accounts')).data.accounts.length === 0, '9) accounts emptied');
 t = await tool(T, 'list_transactions', {});
 ok(!t.isError && t.payload.total === 0 && t.payload.transactions.length === 0, '9) list_transactions emptied (token still valid)');

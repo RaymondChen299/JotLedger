@@ -370,12 +370,12 @@ export async function estimatedRewardStmts(env, user, transactionId, input, now)
     `estimate:${transactionId}`, input.occurred_at, now)];
 }
 
-/** Save AI-extracted issuer activity in the same D1 batch as its purchase. */
+/** Save AI-extracted issuer activity in the same D1 batch as its purchase (stored as 'estimated' until confirmed). */
 export function recognizedRewardStmts(env, user, transactionId, input, events, now) {
   return (events || []).map((event, index) => env.DB.prepare(
     `INSERT INTO reward_events (id, user_id, reward_account_id, card_account_id, transaction_id, reward_type,
        event_type, status, units, amount_cents, unit_name, note, idempotency_key, occurred_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'posted', ?, ?, ?, ?, ?, ?, ?)`
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'estimated', ?, ?, ?, ?, ?, ?, ?)`
   ).bind(uuid(), user.id, event.reward_account_id || null, input.account_id || null, transactionId, event.reward_type,
     event.event_type, event.units, event.amount_cents, event.unit_name, event.note || 'AI识别的奖励活动',
     `reward-ingest:${transactionId}:${index}`, input.occurred_at, now));

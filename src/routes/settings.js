@@ -3,19 +3,56 @@
 //   2) Personal vault (profile + AI settings + secrets, optional PBKDF2+AES-GCM encryption)
 //                                                      POST /api/export/personal-vault · POST /api/import/personal-vault
 // All of these reject Bearer API tokens (Shortcut tokens must never read/modify keys or export data).
-import { json, errorResponse, HttpError, readJson, nowIso, str, isCurrencyCode } from '../utils.js';
-import { sealApiKey, openApiKey, maskApiKey, decryptVault, VAULT_FORMAT, MAX_WORKER_PBKDF2_ITERATIONS } from '../crypto.js';
-import { loadAiSettings, effectiveSettings, resolveActiveKey, getAiUsage, testGeminiConnection, aiDailyMax, DEFAULT_FALLBACK_MODEL } from '../ai.js';
+import { json, errorResponse, HttpError, readJson, nowIso, str, isCurrencyCode, uuid } from '../utils.js';
+import { ALLOWED_RECEIPT_MIME, normalizeMime } from '../storage.js';
+import { sealApiKey, openApiKey, maskApiKey, decryptVault, settingsSecret, VAULT_FORMAT, MAX_WORKER_PBKDF2_ITERATIONS } from '../crypto.js';
+import {
+  loadAiSettings, effectiveSettings, resolveActiveKey, getAiUsage, testGeminiConnection, aiDailyMax,
+  DEFAULT_FALLBACK_MODEL, serverAllowedModels, isServerAllowedModel,
+} from '../ai.js';
 import { DEFAULT_SYMBOL_MAP, loadCurrencySettings, getRate, refreshFxRates } from '../fx.js';
 import { seedUserDefaults } from '../utils.js';
 import { applyBody, baseInput, createTransaction } from './transactions.js';
 import { stepUpConfig, requireStepUp } from '../stepup.js';
+import { bumpSessionVersion } from '../auth.js';
 
 const DB_FORMAT = 'jotledger-db-v1';
 const MAX_IMPORT_BYTES = 25 * 1024 * 1024;
 const MAX_IMPORT_ROWS = 100_000;
 const BATCH_SIZE = 50;
 const MAX_SPREADSHEET_BATCH = 50;
+const AI_TEST_COOLDOWN_MS = 15_000;
+const FX_REFRESH_COOLDOWN_MS = 60_000;
+const cooldownMap = new Map();
+
+function checkUserCooldown(bucket, userId, cooldownMs) {
+  const now = Date.now();
+  const key = `${bucket}:${userId}`;
+  const until = cooldownMap.get(key) || 0;
+  if (until > now) return Math.max(1, Math.ceil((until - now) / 1000));
+  if (cooldownMap.size > 1000) {
+    for (const [k, exp] of cooldownMap) if (exp <= now) cooldownMap.delete(k);
+  }
+  cooldownMap.set(key, now + cooldownMs);
+  return 0;
+}
+
+function isValidImportedReceipt(r, userId) {
+  if (!STORAGE_TYPES.includes(r.storage_type)) return false;
+  const key = r.storage_key;
+  if (typeof key !== 'string' || !key || key.length > 2048 || /[\x00-\x1f\x7f]/.test(key)) return false;
+  if (r.mime_type !== undefined && r.mime_type !== null && r.mime_type !== '') {
+    if (typeof r.mime_type !== 'string' || !ALLOWED_RECEIPT_MIME.includes(normalizeMime(r.mime_type))) return false;
+  }
+  if (r.storage_type === 'r2') {
+    if (!key.startsWith(`${userId}/`) || key.startsWith('/') || key.includes('..') || key.includes('\\')) return false;
+    return true;
+  }
+  if (r.storage_type === 'external_url') return /^https?:\/\//i.test(key);
+  if (r.storage_type === 'webdav') return /^(https?|webdavs?|dav):\/\//i.test(key);
+  if (r.storage_type === 'nas_sftp') return !/^(javascript|data|vbscript|file):/i.test(key) && !key.includes('..');
+  return true;
+}
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const KEY_RE = /^[\x21-\x7e]{16,256}$/;
 const ACTIONS = ['stop', 'fallback_model'];
@@ -42,8 +79,9 @@ const LEDGER_TABLES = [
   { name: 'reward_events', pk: ['id'], cols: ['id', 'user_id', 'reward_account_id', 'card_account_id', 'transaction_id', 'reward_type', 'event_type', 'status', 'units', 'amount_cents', 'unit_name', 'note', 'idempotency_key', 'occurred_at', 'created_at'], order: 'occurred_at' },
 ];
 const STORAGE_TYPES = ['r2', 'webdav', 'nas_sftp', 'ios_photo_id', 'external_url'];
+const NON_IMPORTABLE_USAGE_TABLES = new Set(['ai_usage_periods', 'ai_usage_daily']);
 const IMPORT_DEFAULTS = {
-  accounts: { balance_cents: 0, is_multicurrency: 0, autopay_enabled: 0, autopay_mode: 'full', interest_enabled: 0, interest_compounding: 'monthly' },
+  accounts: { balance_cents: 0, is_default: 0, archived: 0, is_multicurrency: 0, autopay_enabled: 0, autopay_mode: 'full', interest_enabled: 0, interest_compounding: 'monthly' },
   categories: { group_id: null, tip_expected: 0 },
   reward_accounts: { initial_units: 0, archived: 0 },
   card_reward_settings: { reward_type: 'none', settlement_frequency: 'statement', cash_destination: 'statement_credit' },
@@ -91,8 +129,32 @@ async function applyAiSettings(env, userId, input) {
   const cur = rawSettings(env, await loadAiSettings(env, userId));
   const has = (k) => Object.prototype.hasOwnProperty.call(input, k);
 
-  if (has('primary_model')) cur.primary_model = modelField(input.primary_model, 'primary_model');
-  if (has('fallback_model')) cur.fallback_model = modelField(input.fallback_model, 'fallback_model');
+  if (input.clear_api_key === true) {
+    cur.gemini_api_key_enc = null;
+    cur.gemini_api_key_hint = null;
+  }
+  if (typeof input.gemini_api_key === 'string' && input.gemini_api_key.trim()) {
+    const key = input.gemini_api_key.trim();
+    if (!KEY_RE.test(key)) throw new HttpError(400, 'gemini_api_key format looks invalid');
+    cur.gemini_api_key_enc = await sealApiKey(env, key, userId);
+    cur.gemini_api_key_hint = maskApiKey(key);
+  }
+  const hasUserKey = !!cur.gemini_api_key_enc;
+
+  if (has('primary_model')) {
+    const m = modelField(input.primary_model, 'primary_model');
+    if (!hasUserKey && m && !isServerAllowedModel(env, m)) {
+      throw new HttpError(400, `Model "${m}" is not permitted with the shared server key. Allowed models: ${serverAllowedModels(env).join(', ')}`);
+    }
+    cur.primary_model = m;
+  }
+  if (has('fallback_model')) {
+    const m = modelField(input.fallback_model, 'fallback_model');
+    if (!hasUserKey && m && !isServerAllowedModel(env, m)) {
+      throw new HttpError(400, `Fallback model "${m}" is not permitted with the shared server key. Allowed models: ${serverAllowedModels(env).join(', ')}`);
+    }
+    cur.fallback_model = m;
+  }
   if (has('quota_limit')) cur.quota_limit = intIn(input.quota_limit, 0, 1_000_000, 'quota_limit');
   if (has('fallback_quota_limit')) cur.fallback_quota_limit = intIn(input.fallback_quota_limit, 0, 1_000_000, 'fallback_quota_limit');
   if (has('quota_action')) {
@@ -112,15 +174,14 @@ async function applyAiSettings(env, userId, input) {
   if (cur.quota_reset_period === 'weekly' && (cur.quota_reset_day < 1 || cur.quota_reset_day > 7)) {
     throw new HttpError(400, 'quota_reset_day must be 1..7 (ISO weekday) for weekly');
   }
-  if (input.clear_api_key === true) {
-    cur.gemini_api_key_enc = null;
-    cur.gemini_api_key_hint = null;
-  }
-  if (typeof input.gemini_api_key === 'string' && input.gemini_api_key.trim()) {
-    const key = input.gemini_api_key.trim();
-    if (!KEY_RE.test(key)) throw new HttpError(400, 'gemini_api_key format looks invalid');
-    cur.gemini_api_key_enc = await sealApiKey(env, key);
-    cur.gemini_api_key_hint = maskApiKey(key);
+  if (!hasUserKey) {
+    const serverMax = aiDailyMax(env);
+    cur.quota_limit = Math.min(cur.quota_limit, serverMax);
+    cur.fallback_quota_limit = Math.min(cur.fallback_quota_limit, serverMax);
+    if (cur.primary_model && !isServerAllowedModel(env, cur.primary_model)) cur.primary_model = null;
+    if (cur.fallback_model && !isServerAllowedModel(env, cur.fallback_model)) {
+      cur.fallback_model = isServerAllowedModel(env, DEFAULT_FALLBACK_MODEL) ? DEFAULT_FALLBACK_MODEL : null;
+    }
   }
 
   await env.DB.prepare(
@@ -139,8 +200,8 @@ async function applyAiSettings(env, userId, input) {
 
 async function settingsView(env, user) {
   const row = await loadAiSettings(env, user.id);
-  const eff = effectiveSettings(env, row);
   const { source } = await resolveActiveKey(env, row);
+  const eff = effectiveSettings(env, row, { keySource: source });
   return {
     settings: {
       ...eff,
@@ -150,7 +211,9 @@ async function settingsView(env, user) {
       key_encrypted: !!(row && row.gemini_api_key_enc && row.gemini_api_key_enc.startsWith('enc:')),
       server_key_configured: !!env.GEMINI_API_KEY,
       key_source: source,
-      encryption_available: !!(env.SETTINGS_ENCRYPTION_KEY || env.SESSION_SECRET),
+      server_daily_max: aiDailyMax(env),
+      server_allowed_models: serverAllowedModels(env),
+      encryption_available: !!settingsSecret(env),
       updated_at: row ? row.updated_at : null,
       model_presets: MODEL_PRESETS,
     },
@@ -210,13 +273,13 @@ async function importLedger(env, user, ledger, accountMap = {}) {
     for (const row of results) idempotencyIds.set(row.idempotency_key, row.id);
   }
   for (const t of LEDGER_TABLES) {
+    if (NON_IMPORTABLE_USAGE_TABLES.has(t.name)) continue; // Never allow backups to overwrite or reset server-key AI usage
     const sql = upsertSql(t);
     for (const r of ledger[t.name] || []) {
       if (!r || typeof r !== 'object' || Array.isArray(r)) throw new HttpError(400, `${t.name}: invalid row`);
-      if (t.name === 'receipts' && (!STORAGE_TYPES.includes(r.storage_type) ||
-          (r.storage_type === 'r2' && !(typeof r.storage_key === 'string' && r.storage_key.startsWith(`${user.id}/`))))) {
+      if (t.name === 'receipts' && !isValidImportedReceipt(r, user.id)) {
         skipped.receipts++;
-        continue; // R2 objects of other users are never importable
+        continue; // Invalid MIME, unsafe URI/path, or foreign R2 key
       }
       if (t.name === 'transactions' && r.idempotency_key) {
         const priorId = idempotencyIds.get(r.idempotency_key);
@@ -265,7 +328,7 @@ async function applyAccountMapping(env, user, source, accountMap = {}) {
   const targets = new Set();
   for (const row of rows) {
     if (!row?.id) continue;
-    const selected = accountMap[row.id];
+    const selected = Object.hasOwn(accountMap, row.id) ? accountMap[row.id] : undefined;
     if (!selected) continue;
     if (selected === 'create') {
       const collision = await env.DB.prepare('SELECT id FROM accounts WHERE id = ? AND user_id = ?').bind(row.id, user.id).first();
@@ -302,7 +365,7 @@ async function validateAccountMapping(env, user, rows, accountMap, hasTransactio
   if (!accountMap || typeof accountMap !== 'object' || Array.isArray(accountMap)) throw new HttpError(400, 'account_map must be an object');
   const used = new Set();
   for (const row of rows || []) {
-    const selected = accountMap[row?.id];
+    const selected = row?.id && Object.hasOwn(accountMap, row.id) ? accountMap[row.id] : undefined;
     if (!selected || selected === 'create') continue;
     if (typeof selected !== 'string') throw new HttpError(400, 'account_map contains an invalid target');
     const target = await env.DB.prepare('SELECT id, type, currency, is_multicurrency FROM accounts WHERE id = ? AND user_id = ?').bind(selected, user.id).first();
@@ -359,9 +422,10 @@ async function personalProfileLedger(env, user, data, accountMap = {}) {
   const balances = [];
   for (const profile of accountProfiles) {
     if (!profile || typeof profile !== 'object' || typeof profile.id !== 'string') continue;
-    const mappedId = accountMap[profile.id] && accountMap[profile.id] !== 'create' ? accountMap[profile.id] : profile.id;
+    const mapped = Object.hasOwn(accountMap, profile.id) ? accountMap[profile.id] : undefined;
+    const mappedId = mapped && mapped !== 'create' ? mapped : profile.id;
     const existing = await env.DB.prepare('SELECT balance_cents FROM accounts WHERE id = ? AND user_id = ?').bind(mappedId, user.id).first();
-    const balance = accountMap[profile.id] === 'create' ? 0 : (existing?.balance_cents ?? 0);
+    const balance = mapped === 'create' ? 0 : (existing?.balance_cents ?? 0);
     accounts.push({ ...profile, balance_cents: balance, user_id: user.id, created_at: profile.created_at || nowIso(), updated_at: nowIso() });
     if (profile.is_multicurrency) balances.push({ account_id: profile.id, user_id: user.id, currency: profile.currency, balance_cents: balance, updated_at: nowIso() });
   }
@@ -498,7 +562,8 @@ async function fxRatesRoute(ctx) {
 
 const WIPE_TABLES = ['receipts', 'reward_events', 'transaction_items', 'transactions', 'recurring_rules', 'budgets', 'account_balances',
   'account_identifiers', 'card_reward_settings', 'accounts', 'categories', 'category_groups', 'reward_accounts', 'user_currency_settings'];
-const WIPE_AI_TABLES = ['user_ai_settings', 'ai_usage_periods', 'ai_usage_daily'];
+// Preserve ai_usage_periods and ai_usage_daily on wipe so wiping cannot reset shared server-key AI quotas.
+const WIPE_AI_TABLES = ['user_ai_settings'];
 
 async function wipeUserData(env, user, includeAi, reseed) {
   const { results: r2 } = await env.DB.prepare("SELECT storage_type, storage_key FROM receipts WHERE user_id = ? AND storage_type = 'r2'").bind(user.id).all();
@@ -516,6 +581,7 @@ async function wipeUserData(env, user, includeAi, reseed) {
     }
   } catch { /* best effort */ }
   if (reseed) await seedUserDefaults(env, user.id, user.default_currency);
+  await bumpSessionVersion(env, user.id);
   return { ok: true, wiped: tables, r2_objects_deleted: r2Deleted, ai_settings_wiped: includeAi, reseeded: reseed };
 }
 
@@ -550,6 +616,12 @@ export async function handleSettingsRoutes(ctx) {
     if (ctx.via === 'token') return errorResponse(403, 'API tokens cannot change currency settings or refresh rates');
     if (path === '/api/settings/currency') return currencySettingsRoute(ctx);
     if (m !== 'POST') return errorResponse(405, 'Use POST');
+    const retryAfter = checkUserCooldown('fx_refresh', user.id, FX_REFRESH_COOLDOWN_MS);
+    if (retryAfter) {
+      const res = errorResponse(429, `FX refresh rate-limited; retry in ${retryAfter}s`, { retry_after: retryAfter });
+      res.headers.set('Retry-After', String(retryAfter));
+      return res;
+    }
     const body = await readJson(request);
     const base = String(body.base || user.default_currency).toUpperCase();
     try { return json(await refreshFxRates(env, base)); }
@@ -571,12 +643,19 @@ export async function handleSettingsRoutes(ctx) {
   }
   if (path === '/api/settings/ai/test') {
     if (m !== 'POST') return errorResponse(405, 'Use POST');
+    const retryAfter = checkUserCooldown('ai_test', user.id, AI_TEST_COOLDOWN_MS);
+    if (retryAfter) {
+      const res = errorResponse(429, `Too many AI connectivity checks; retry in ${retryAfter}s`, { retry_after: retryAfter });
+      res.headers.set('Retry-After', String(retryAfter));
+      return res;
+    }
     return json(await testGeminiConnection(env, user));
   }
 
   // Pathway 1 — database backup (no secrets)
   if (path === '/api/export/database') {
     if (m !== 'GET') return errorResponse(405, 'Use GET');
+    await requireStepUp(ctx, {});
     const profile = await env.DB.prepare(`SELECT ${PROFILE_COLS} FROM users WHERE id = ?`).bind(user.id).first();
     const ledger = await exportLedger(env, user.id);
     const body = { format: DB_FORMAT, exported_at: nowIso(), user: profile, ...ledger };
@@ -590,6 +669,7 @@ export async function handleSettingsRoutes(ctx) {
       const { results: existingAccounts } = await env.DB.prepare('SELECT id, name, type, currency, archived, is_multicurrency FROM accounts WHERE user_id = ? ORDER BY archived, name').bind(user.id).all();
       return json({ preview: true, include_ledger: true, accounts: (body.accounts || []).map((a) => ({ id: a.id, name: a.name, type: a.type, currency: a.currency })), existing_accounts: existingAccounts });
     }
+    await requireStepUp(ctx, body);
     await validateAccountMapping(env, user, body.accounts || [], body.account_map || {}, !!(body.transactions || []).length);
     await restoreProfile(env, user, body.user);
     return json({ ok: true, imported: await importLedger(env, user, body, body.account_map || {}) });
@@ -618,7 +698,7 @@ export async function handleSettingsRoutes(ctx) {
     const data = {
       user: profile,
       ai_settings: {
-        gemini_api_key: row && row.gemini_api_key_enc ? await openApiKey(env, row.gemini_api_key_enc) : null,
+        gemini_api_key: row && row.gemini_api_key_enc ? await openApiKey(env, row.gemini_api_key_enc, user.id) : null,
         primary_model: row ? row.primary_model : null,
         fallback_model: eff.fallback_model,
         quota_limit: eff.quota_limit,

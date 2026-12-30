@@ -1,15 +1,59 @@
 // Authentication: single | access (verified Cloudflare Access JWT) | entra (validated OIDC), plus per-user API tokens.
 import {
-  json, errorResponse, readJson, uuid, nowIso, sha256Hex, randomHex, ensureUser, str,
+  json, errorResponse, readJson, uuid, nowIso, sha256Hex, randomHex, ensureUser, str, clampInt,
   b64urlEncode, b64urlDecodeToBytes, b64urlDecodeToString, HttpError,
 } from './utils.js';
-import { stepUpConfig, getStepUpStatus, signStepUpToken, stepUpCookieHeader } from './stepup.js';
+import { stepUpConfig, getStepUpStatus, signStepUpToken, stepUpCookieHeader, requireStepUp } from './stepup.js';
+import { isNotifyConfigured, notifyTokenEvent } from './notify.js';
 
 const SESSION_COOKIE = 'jgz_session';
 const OAUTH_COOKIE = 'jgz_oauth';
 const SESSION_TTL_S = 7 * 24 * 3600;
+const DEFAULT_SESSION_MAX_AGE_DAYS = 30;
 const OAUTH_TTL_S = 600;
 const JWKS_TTL_MS = 24 * 3600_000;
+const DEFAULT_TOKEN_TTL_DAYS = 180;
+const MIN_TOKEN_TTL_DAYS = 7;
+const MAX_TOKEN_TTL_DAYS = 365;
+const DEFAULT_RENEW_WINDOW_DAYS = 60;
+const DAY_MS = 86400_000;
+
+function tokenTtlDays(env) {
+  return clampInt(env && env.TOKEN_TTL_DAYS, MIN_TOKEN_TTL_DAYS, MAX_TOKEN_TTL_DAYS, DEFAULT_TOKEN_TTL_DAYS);
+}
+
+function tokenRenewWindowDays(env) {
+  return clampInt(env && env.TOKEN_RENEW_WINDOW_DAYS, 1, 180, DEFAULT_RENEW_WINDOW_DAYS);
+}
+
+function computeExpiresAt(fromIso, ttlDays) {
+  const baseMs = Date.parse(fromIso);
+  return tokenIso(new Date((Number.isFinite(baseMs) ? baseMs : Date.now()) + ttlDays * DAY_MS));
+}
+
+function tokenIso(date = new Date()) { return date.toISOString().replace(/\.\d{3}Z$/, 'Z'); }
+
+function isTokenExpired(expiresAt, nowMs = Date.now()) {
+  if (!expiresAt) return false;
+  const expMs = Date.parse(expiresAt);
+  if (Number.isFinite(expMs)) return expMs <= nowMs;
+  return String(expiresAt) <= new Date(nowMs).toISOString();
+}
+
+function daysRemaining(expiresAt, nowMs = Date.now()) {
+  if (!expiresAt) return null;
+  const expMs = Date.parse(expiresAt);
+  if (!Number.isFinite(expMs)) return null;
+  return Math.max(0, Math.ceil((expMs - nowMs) / DAY_MS));
+}
+
+function tokenStatus(row, windowDays, nowMs = Date.now()) {
+  if (row.revoked_at) return 'revoked';
+  if (isTokenExpired(row.expires_at, nowMs)) return 'expired';
+  const days = daysRemaining(row.expires_at, nowMs);
+  if (days !== null && days <= windowDays) return 'expiring_soon';
+  return 'active';
+}
 
 export function authMode(env) {
   const m = String(env.AUTH_MODE || 'access').trim().toLowerCase();
@@ -51,7 +95,26 @@ async function signValue(env, obj, domain = 'session') {
   return `${body}.${b64urlEncode(sig)}`;
 }
 
-async function verifyValue(env, token, domain = 'session') {
+export function sessionMaxAgeSeconds(env) {
+  return clampInt(env && env.SESSION_MAX_AGE_DAYS, 1, 365, DEFAULT_SESSION_MAX_AGE_DAYS) * 86400;
+}
+
+export function hasSessionCookie(request) {
+  return !!parseCookies(request)[SESSION_COOKIE];
+}
+
+export function clearSessionCookieHeader(url) {
+  return cookieString(SESSION_COOKIE, '', url, 0);
+}
+
+export async function bumpSessionVersion(env, userId) {
+  if (!userId) return;
+  await env.DB.prepare(
+    'UPDATE users SET session_version = COALESCE(session_version, 1) + 1, updated_at = ? WHERE id = ?'
+  ).bind(nowIso(), userId).run();
+}
+
+async function verifyValue(env, token, domain = 'session', nowSec = Math.floor(Date.now() / 1000)) {
   if (!token) return null;
   const parts = token.split('.');
   if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
@@ -62,12 +125,31 @@ async function verifyValue(env, token, domain = 'session') {
     if (!ok) return null;
     const obj = JSON.parse(b64urlDecodeToString(body));
     if (!obj || obj.typ !== domain) return null;
-    if (obj.exp && obj.exp < Math.floor(Date.now() / 1000)) return null;
+    if (obj.exp && obj.exp < nowSec) return null;
     return obj;
   } catch (e) {
     if (e instanceof HttpError) throw e;
     return null;
   }
+}
+
+export async function signSessionCookieValue(env, { uid, sv = 1, origIat, now = Math.floor(Date.now() / 1000) }) {
+  const start = Number.isFinite(origIat) ? Math.floor(origIat) : now;
+  const maxExp = start + sessionMaxAgeSeconds(env);
+  const exp = Math.min(now + SESSION_TTL_S, maxExp);
+  if (exp <= now) return null;
+  return signValue(env, { uid, sv: Number(sv) || 1, orig_iat: start, exp }, 'session');
+}
+
+export async function verifySessionCookieValue(env, token, now = Math.floor(Date.now() / 1000)) {
+  const sess = await verifyValue(env, token, 'session', now);
+  if (!sess || !sess.uid) return null;
+  const maxAge = sessionMaxAgeSeconds(env);
+  const origIat = Number.isFinite(sess.orig_iat)
+    ? sess.orig_iat
+    : (Number.isFinite(sess.exp) ? Math.min(now, sess.exp - SESSION_TTL_S) : now);
+  if (origIat > now + 60 || now - origIat > maxAge) return null;
+  return { uid: sess.uid, sv: sess.sv ?? null, orig_iat: origIat, exp: sess.exp };
 }
 
 // ---------- Cloudflare Access (required JWT verification in access mode) ----------
@@ -167,24 +249,40 @@ async function userFromBearer(env, request) {
   if (!m) return undefined; // no bearer presented
   const hash = await sha256Hex(m[1]);
   const row = await env.DB.prepare(
-    `SELECT u.*, t.id AS token_id, t.last_used_at AS token_last_used FROM api_tokens t
-     JOIN users u ON u.id = t.user_id WHERE t.token_hash = ? AND t.revoked_at IS NULL`
+    `SELECT u.*, t.id AS token_id, t.name AS token_name, t.scopes AS token_scopes,
+            t.expires_at AS token_expires_at, t.created_at AS token_created_at,
+            t.last_used_at AS token_last_used
+     FROM api_tokens t
+     JOIN users u ON u.id = t.user_id
+     WHERE t.token_hash = ? AND t.revoked_at IS NULL`
   ).bind(hash).first();
-  if (!row) return null;
+  if (!row || isTokenExpired(row.token_expires_at)) return null;
   const hourAgo = new Date(Date.now() - 3600_000).toISOString();
   if (!row.token_last_used || row.token_last_used < hourAgo) {
-    await env.DB.prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').bind(nowIso(), row.token_id).run();
+    await env.DB.prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ? AND user_id = ?').bind(nowIso(), row.token_id, row.id).run();
   }
-  const { token_id, token_last_used, ...user } = row;
-  return user;
+  const {
+    token_id, token_name, token_scopes, token_expires_at, token_created_at, token_last_used,
+    ...user
+  } = row;
+  return {
+    user,
+    token: {
+      id: token_id,
+      name: token_name,
+      scopes: token_scopes || 'automation',
+      expires_at: token_expires_at || null,
+      created_at: token_created_at,
+    },
+  };
 }
 
-/** Returns { user, via } or null when unauthenticated. */
+/** Returns { user, via, token? } or null when unauthenticated. */
 export async function authenticate(request, env) {
   const mode = authMode(env);
-  const bearerUser = await userFromBearer(env, request);
-  if (bearerUser === null) return null; // bearer presented but invalid
-  if (bearerUser) return { user: bearerUser, via: 'token' };
+  const bearer = await userFromBearer(env, request);
+  if (bearer === null) return null; // bearer presented but invalid or expired
+  if (bearer) return { user: bearer.user, via: 'token', token: bearer.token };
 
   if (mode === 'single') {
     const id = (env.SINGLE_USER_ID || 'owner').trim() || 'owner';
@@ -206,11 +304,18 @@ export async function authenticate(request, env) {
     return { user, via: 'access' };
   }
 
-  // entra: signed session cookie
-  const sess = await verifyValue(env, parseCookies(request)[SESSION_COOKIE]);
+  // entra: signed session cookie with absolute lifetime (orig_iat) and server-side revocation (session_version)
+  const sess = await verifySessionCookieValue(env, parseCookies(request)[SESSION_COOKIE]);
   if (!sess || !sess.uid) return null;
   const user = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(sess.uid).first();
-  return user ? { user, via: 'session' } : null;
+  if (!user) return null;
+  const userSv = Number(user.session_version ?? 1);
+  if (sess.sv !== null && sess.sv !== undefined) {
+    if (Number(sess.sv) !== userSv) return null;
+  } else if (userSv !== 1) {
+    return null;
+  }
+  return { user, via: 'session', session: { orig_iat: sess.orig_iat, sv: userSv } };
 }
 
 /** Reject cross-origin state-changing requests that rely on ambient credentials (cookies / Access). */
@@ -367,8 +472,9 @@ async function entraCallback(request, env, url) {
     if (!stepUpToken) return callbackFail(url, oauth, 'stepup_secret_missing');
   }
   const email = (claims.email || claims.preferred_username || '').toLowerCase() || null;
-  await ensureUser(env, { id: userId, email, displayName: claims.name || email, provider: 'entra' });
-  const session = await signValue(env, { uid: userId, exp: now + SESSION_TTL_S }, 'session');
+  const user = await ensureUser(env, { id: userId, email, displayName: claims.name || email, provider: 'entra' });
+  const userSv = Number(user?.session_version ?? 1);
+  const session = await signSessionCookieValue(env, { uid: userId, sv: userSv, origIat: now, now });
   const res = new Response(null, { status: 302, headers: { Location: safeReturnPath(oauth.returnTo), 'Cache-Control': 'no-store' } });
   res.headers.append('Set-Cookie', cookieString(SESSION_COOKIE, session, url, SESSION_TTL_S));
   res.headers.append('Set-Cookie', cookieString(OAUTH_COOKIE, '', url, 0));
@@ -401,9 +507,37 @@ export async function handleAuthRoutes(request, env, url) {
       stepup: a ? await getStepUpStatus(request, env, a.user) : null,
     });
     if (a?.via === 'session') {
-      const session = await signValue(env, { uid: a.user.id, exp: Math.floor(Date.now() / 1000) + SESSION_TTL_S });
-      res.headers.append('Set-Cookie', cookieString(SESSION_COOKIE, session, url, SESSION_TTL_S));
+      const now = Math.floor(Date.now() / 1000);
+      const origIat = a.session?.orig_iat ?? now;
+      const userSv = Number(a.user.session_version ?? 1);
+      const maxExp = origIat + sessionMaxAgeSeconds(env);
+      const remainingMaxAge = Math.max(0, Math.min(SESSION_TTL_S, maxExp - now));
+      const session = await signSessionCookieValue(env, { uid: a.user.id, sv: userSv, origIat, now });
+      if (session && remainingMaxAge > 0) {
+        res.headers.append('Set-Cookie', cookieString(SESSION_COOKIE, session, url, remainingMaxAge));
+      }
+    } else if (!a && mode === 'entra' && hasSessionCookie(request)) {
+      res.headers.append('Set-Cookie', clearSessionCookieHeader(url));
     }
+    return res;
+  }
+  if (path === '/api/auth/logout') {
+    if (request.method !== 'POST') {
+      const res = errorResponse(405, 'Method not allowed: use POST');
+      res.headers.set('Allow', 'POST');
+      return res;
+    }
+    if (/^Bearer\s/i.test(request.headers.get('Authorization') || '')) {
+      return errorResponse(403, 'API tokens cannot call logout');
+    }
+    if (!checkOrigin(request, url)) return errorResponse(403, 'Cross-origin request blocked');
+    const a = await authenticate(request, env).catch(() => null);
+    if (a && a.user && a.via !== 'token') {
+      await bumpSessionVersion(env, a.user.id);
+    }
+    const res = json({ ok: true });
+    res.headers.append('Set-Cookie', clearSessionCookieHeader(url));
+    res.headers.append('Set-Cookie', stepUpCookieHeader('', url, 0));
     return res;
   }
   if (path === '/api/auth/stepup/verify') return null; // handled after authenticate() in handleStepUpRoutes
@@ -417,55 +551,242 @@ export async function handleAuthRoutes(request, env, url) {
     return entraLogin(request, env, url, { stepUp: true, user: a.user });
   }
   if (path === '/api/auth/callback' && request.method === 'GET') return entraCallback(request, env, url);
-  if (path === '/api/auth/logout') {
-    if (request.method === 'POST' && !checkOrigin(request, url)) return errorResponse(403, 'Cross-origin request blocked');
-    const clear = cookieString(SESSION_COOKIE, '', url, 0);
-    const res = request.method === 'GET'
-      ? new Response(null, { status: 302, headers: { Location: '/', 'Cache-Control': 'no-store' } })
-      : json({ ok: true });
-    res.headers.append('Set-Cookie', clear);
-    res.headers.append('Set-Cookie', stepUpCookieHeader('', url, 0));
-    return res;
-  }
   return errorResponse(404, 'Not found');
 }
 
-// ---------- API tokens for iOS Shortcuts ----------
+// ---------- API tokens for iOS Shortcuts & automation ----------
 
-/** Handles /api/tokens[/:id]. ctx = { request, env, url, user, via } */
+async function issueReplacementToken(env, user, oldToken, ttlDays) {
+  const now = tokenIso();
+  const expiresAt = computeExpiresAt(now, ttlDays);
+  const newToken = `jgz_${randomHex(24)}`;
+  const newId = uuid();
+  const newHash = await sha256Hex(newToken);
+  const scopes = oldToken.scopes || 'automation';
+  const batchRes = await env.DB.batch([
+    env.DB.prepare(
+      'UPDATE api_tokens SET revoked_at = ?1 WHERE id = ?2 AND user_id = ?3 AND revoked_at IS NULL'
+    ).bind(now, oldToken.id, user.id),
+    env.DB.prepare(
+      `INSERT INTO api_tokens (id, user_id, name, token_hash, scopes, expires_at, rotated_from_id, created_at)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+       WHERE EXISTS (SELECT 1 FROM api_tokens WHERE id = ?7 AND user_id = ?2 AND revoked_at = ?9)
+         AND NOT EXISTS (SELECT 1 FROM api_tokens WHERE rotated_from_id = ?7)`
+    ).bind(newId, user.id, oldToken.name, newHash, scopes, expiresAt, oldToken.id, now, now),
+  ]);
+  if (!batchRes[0]?.meta || batchRes[0].meta.changes !== 1 || batchRes[1]?.meta?.changes !== 1) {
+    return null;
+  }
+  return {
+    id: newId,
+    name: oldToken.name,
+    token: newToken,
+    scopes,
+    created_at: now,
+    expires_at: expiresAt,
+    days_remaining: daysRemaining(expiresAt),
+    replaced_token_id: oldToken.id,
+  };
+}
+
+/** Handles /api/tokens[/current|/renew|/:id|/:id/rotate]. ctx = { request, env, url, user, via, token, ectx } */
 export async function handleTokenRoutes(ctx) {
   const { request, env, url, user } = ctx;
-  const m = /^\/api\/tokens(?:\/([^/]+))?$/.exec(url.pathname);
+  const path = url.pathname;
+  if (path !== '/api/tokens' && !path.startsWith('/api/tokens/')) return null;
+
+  const windowDays = tokenRenewWindowDays(env);
+
+  if (path === '/api/tokens/current') {
+    if (request.method !== 'GET') return errorResponse(405, 'Use GET');
+    if (ctx.via !== 'token' || !ctx.token) return errorResponse(403, 'Bearer API token required');
+    const days = daysRemaining(ctx.token.expires_at);
+    return json({
+      id: ctx.token.id,
+      name: ctx.token.name,
+      scopes: ctx.token.scopes || 'automation',
+      created_at: ctx.token.created_at,
+      expires_at: ctx.token.expires_at,
+      days_remaining: days,
+      renewable: days !== null && days <= windowDays,
+      renew_window_days: windowDays,
+    });
+  }
+
+  if (path === '/api/tokens/renew') {
+    if (request.method !== 'POST') return errorResponse(405, 'Use POST');
+    if (ctx.via !== 'token' || !ctx.token) return errorResponse(403, 'Bearer API token required');
+    const days = daysRemaining(ctx.token.expires_at);
+    if (days === null || days > windowDays) {
+      return errorResponse(400, `Token expires in ${days ?? 'unknown'} days; self-renewal is only allowed within ${windowDays} days of expiry`, {
+        days_remaining: days,
+        renew_window_days: windowDays,
+        renewable: false,
+      });
+    }
+    const ttlDays = tokenTtlDays(env);
+    const issued = await issueReplacementToken(env, user, ctx.token, ttlDays);
+    if (!issued) return errorResponse(409, 'Token has already been renewed or revoked');
+    ctx.ectx?.waitUntil(notifyTokenEvent(env, {
+      event: 'renewed',
+      user,
+      tokenName: issued.name,
+      tokenId: issued.id,
+      expiresAt: issued.expires_at,
+      daysRemaining: issued.days_remaining,
+      extra: { replacedTokenId: issued.replaced_token_id },
+    }));
+    return json(issued);
+  }
+
+  const rotateMatch = /^\/api\/tokens\/([^/]+)\/rotate$/.exec(path);
+  if (rotateMatch) {
+    if (request.method !== 'POST') return errorResponse(405, 'Use POST');
+    if (ctx.via === 'token') return errorResponse(403, 'API tokens cannot rotate tokens via this endpoint');
+    const body = await readJson(request);
+    await requireStepUp(ctx, body);
+    const existing = await env.DB.prepare(
+      'SELECT id, name, scopes, revoked_at, expires_at FROM api_tokens WHERE id = ? AND user_id = ?'
+    ).bind(rotateMatch[1], user.id).first();
+    if (!existing || existing.revoked_at) return errorResponse(404, 'Token not found or already revoked');
+    const ttlDays = body.ttl_days !== undefined && body.ttl_days !== null && body.ttl_days !== ''
+      ? clampInt(body.ttl_days, MIN_TOKEN_TTL_DAYS, MAX_TOKEN_TTL_DAYS, tokenTtlDays(env))
+      : tokenTtlDays(env);
+    const issued = await issueReplacementToken(env, user, existing, ttlDays);
+    if (!issued) return errorResponse(409, 'Token was already rotated or revoked');
+    ctx.ectx?.waitUntil(notifyTokenEvent(env, {
+      event: 'rotated',
+      user,
+      tokenName: issued.name,
+      tokenId: issued.id,
+      expiresAt: issued.expires_at,
+      daysRemaining: issued.days_remaining,
+      extra: { replacedTokenId: issued.replaced_token_id },
+    }));
+    return json(issued);
+  }
+
+  const m = /^\/api\/tokens(?:\/([^/]+))?$/.exec(path);
   if (!m) return null;
   const id = m[1];
 
   if (!id && request.method === 'GET') {
     if (ctx.via === 'token') return errorResponse(403, 'API tokens cannot list tokens');
     const { results } = await env.DB.prepare(
-      'SELECT id, name, last_used_at, revoked_at, created_at FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC'
+      `SELECT id, name, scopes, last_used_at, revoked_at, created_at, expires_at,
+              last_reminded_at, reminder_stage, rotated_from_id
+       FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC LIMIT 100`
     ).bind(user.id).all();
-    return json({ tokens: results });
+    const nowMs = Date.now();
+    const tokens = results.map((row) => ({
+      ...row,
+      days_remaining: row.revoked_at ? 0 : daysRemaining(row.expires_at, nowMs),
+      status: tokenStatus(row, windowDays, nowMs),
+    }));
+    return json({ tokens, renew_window_days: windowDays, default_ttl_days: tokenTtlDays(env) });
   }
   if (!id && request.method === 'POST') {
     if (ctx.via === 'token') return errorResponse(403, 'API tokens cannot create other tokens');
     const body = await readJson(request);
+    await requireStepUp(ctx, body);
     const name = str(body.name, 60) || 'iOS Shortcut';
+    const ttlDays = body.ttl_days !== undefined && body.ttl_days !== null && body.ttl_days !== ''
+      ? clampInt(body.ttl_days, MIN_TOKEN_TTL_DAYS, MAX_TOKEN_TTL_DAYS, tokenTtlDays(env))
+      : tokenTtlDays(env);
     const token = `jgz_${randomHex(24)}`;
     const tid = uuid();
-    const now = nowIso();
+    const now = tokenIso();
+    const expiresAt = computeExpiresAt(now, ttlDays);
+    const scopes = 'automation';
     await env.DB.prepare(
-      'INSERT INTO api_tokens (id, user_id, name, token_hash, created_at) VALUES (?, ?, ?, ?, ?)'
-    ).bind(tid, user.id, name, await sha256Hex(token), now).run();
+      `INSERT INTO api_tokens (id, user_id, name, token_hash, scopes, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).bind(tid, user.id, name, await sha256Hex(token), scopes, expiresAt, now).run();
+    const days = daysRemaining(expiresAt);
+    ctx.ectx?.waitUntil(notifyTokenEvent(env, {
+      event: 'created',
+      user,
+      tokenName: name,
+      tokenId: tid,
+      expiresAt,
+      daysRemaining: days,
+    }));
     // The plaintext token is returned exactly once.
-    return json({ id: tid, name, token, created_at: now }, 201);
+    return json({ id: tid, name, token, scopes, created_at: now, expires_at: expiresAt, days_remaining: days }, 201);
   }
   if (id && request.method === 'DELETE') {
     if (ctx.via === 'token') return errorResponse(403, 'API tokens cannot revoke tokens');
-    const r = await env.DB.prepare(
-      'UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL'
-    ).bind(nowIso(), id, user.id).run();
-    if (!r.meta.changes) return errorResponse(404, 'Token not found');
+    const row = await env.DB.prepare(
+      'UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL RETURNING id, name, expires_at'
+    ).bind(nowIso(), id, user.id).first();
+    if (!row) return errorResponse(404, 'Token not found');
+    ctx.ectx?.waitUntil(notifyTokenEvent(env, {
+      event: 'revoked',
+      user,
+      tokenName: row.name,
+      tokenId: row.id,
+      expiresAt: row.expires_at,
+    }));
     return json({ ok: true });
   }
   return errorResponse(405, 'Method not allowed');
+}
+
+/**
+ * Daily Cron handler: sends monotonic expiry reminders at <=60d (stage 1), <=30d (stage 2), and <=7d (stage 3).
+ */
+export async function processTokenExpiryReminders(env) {
+  if (!isNotifyConfigured(env)) return { checked: 0, reminded: 0, skipped: 0, failed: 0 };
+  const { results } = await env.DB.prepare(
+    `SELECT t.id, t.user_id, t.name, t.expires_at, t.reminder_stage, t.last_reminded_at,
+            u.email, u.display_name
+     FROM api_tokens t
+     JOIN users u ON u.id = t.user_id
+     WHERE t.revoked_at IS NULL AND t.expires_at IS NOT NULL`
+  ).all();
+
+  const nowMs = Date.now();
+  let checked = 0;
+  let reminded = 0;
+  let skipped = 0;
+  let failed = 0;
+
+  for (const row of results) {
+    checked++;
+    const lastRemindedMs = row.last_reminded_at ? Date.parse(row.last_reminded_at) : NaN;
+    if (Number.isFinite(lastRemindedMs) && nowMs - lastRemindedMs < 12 * 3600_000) { skipped++; continue; }
+    if (isTokenExpired(row.expires_at, nowMs)) continue;
+    const days = daysRemaining(row.expires_at, nowMs);
+    if (days === null || days <= 0 || days > 60) continue;
+
+    const targetStage = days <= 7 ? 3 : days <= 30 ? 2 : 1;
+    const currentStage = Number(row.reminder_stage || 0);
+    if (targetStage <= currentStage) continue;
+
+    const res = await notifyTokenEvent(env, {
+      event: 'expiring',
+      user: { id: row.user_id, email: row.email, display_name: row.display_name },
+      tokenName: row.name,
+      tokenId: row.id,
+      expiresAt: row.expires_at,
+      daysRemaining: days,
+      extra: { stage: targetStage },
+    });
+
+    if (res.ok) {
+      await env.DB.prepare(
+        'UPDATE api_tokens SET reminder_stage = ?, last_reminded_at = ? WHERE id = ? AND user_id = ?'
+      ).bind(targetStage, nowIso(), row.id, row.user_id).run();
+      reminded++;
+    } else if (res.skipped) {
+      skipped++;
+    } else {
+      await env.DB.prepare(
+        'UPDATE api_tokens SET last_reminded_at = ? WHERE id = ? AND user_id = ?'
+      ).bind(tokenIso(new Date(nowMs)), row.id, row.user_id).run();
+      failed++;
+    }
+  }
+
+  return { checked, reminded, skipped, failed };
 }

@@ -11,6 +11,9 @@ import { createTransaction, getTransactionFull, itemsFromBody } from './transact
 import { getRate, loadCurrencySettings } from '../fx.js';
 
 const MAX_AUDIO_BYTES = 10 * 1024 * 1024;
+const MAX_MULTIPART_FILES = 2;
+const MAX_MULTIPART_TOTAL_BYTES = 20 * 1024 * 1024;
+const MAX_MULTIPART_CONTENT_LENGTH = 25 * 1024 * 1024;
 
 const EXT_MIME = {
   jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', heic: 'image/heic', heif: 'image/heif',
@@ -37,22 +40,54 @@ async function parseRequest(request) {
   const files = [];
   let fields;
   if (ct.includes('multipart/form-data')) {
+    const clRaw = request.headers.get('Content-Length');
+    if (clRaw !== null) {
+      const cl = Number(clRaw);
+      if (Number.isFinite(cl) && cl > MAX_MULTIPART_CONTENT_LENGTH) {
+        throw new HttpError(413, 'Multipart payload is too large (max 25 MB)');
+      }
+    }
     const form = await request.formData();
     fields = {};
+    const pendingFiles = [];
+    let declaredTotalBytes = 0;
     for (const [k, v] of form.entries()) {
       if (isFileLike(v)) {
         if (v.size === 0) continue;
-        if (v.size > MAX_RECEIPT_BYTES) throw new HttpError(413, `${k} is too large (max 10 MB)`);
-        files.push({ field: k, bytes: new Uint8Array(await v.arrayBuffer()), mime: inferMime(v.type, v.name), filename: v.name || null });
+        if (pendingFiles.length >= MAX_MULTIPART_FILES) {
+          throw new HttpError(400, `Too many uploaded files (max ${MAX_MULTIPART_FILES})`);
+        }
+        if (v.size > MAX_RECEIPT_BYTES) {
+          throw new HttpError(413, `${k} is too large (max 10 MB)`);
+        }
+        declaredTotalBytes += v.size;
+        if (declaredTotalBytes > MAX_MULTIPART_TOTAL_BYTES) {
+          throw new HttpError(413, 'Total uploaded file size is too large (max 20 MB)');
+        }
+        pendingFiles.push([k, v]);
       } else {
         fields[k] = v;
       }
     }
+    let actualTotalBytes = 0;
+    for (const [k, v] of pendingFiles) {
+      const bytes = new Uint8Array(await v.arrayBuffer());
+      if (bytes.byteLength > MAX_RECEIPT_BYTES) throw new HttpError(413, `${k} is too large (max 10 MB)`);
+      actualTotalBytes += bytes.byteLength;
+      if (actualTotalBytes > MAX_MULTIPART_TOTAL_BYTES) {
+        throw new HttpError(413, 'Total uploaded file size is too large (max 20 MB)');
+      }
+      files.push({ field: k, bytes, mime: inferMime(v.type, v.name), filename: v.name || null });
+    }
   } else {
     fields = await readJson(request);
+    let totalBytes = 0;
     for (const [field, mimeKey] of [['image', 'image_mime'], ['file', 'file_mime'], ['audio', 'audio_mime']]) {
       const b64 = fields[`${field}_base64`];
       if (typeof b64 === 'string' && b64) {
+        if (files.length >= MAX_MULTIPART_FILES) {
+          throw new HttpError(400, `Too many uploaded files (max ${MAX_MULTIPART_FILES})`);
+        }
         let bytes;
         try {
           bytes = base64ToBytes(b64.replace(/^data:[^,]*,/, ''));
@@ -60,6 +95,10 @@ async function parseRequest(request) {
           throw new HttpError(400, `${field}_base64 is not valid base64`);
         }
         if (bytes.length > MAX_RECEIPT_BYTES) throw new HttpError(413, `${field} is too large (max 10 MB)`);
+        totalBytes += bytes.length;
+        if (totalBytes > MAX_MULTIPART_TOTAL_BYTES) {
+          throw new HttpError(413, 'Total uploaded file size is too large (max 20 MB)');
+        }
         files.push({ field, bytes, mime: inferMime(fields[mimeKey], fields[`${field}_filename`] || ''), filename: str(fields[`${field}_filename`], 200) });
       }
     }
@@ -216,7 +255,7 @@ async function ingest(ctx) {
       exactBase = P.settled_amount_cents;
       fxSource = 'receipt';
       rateProvider = 'receipt';
-    } else if (Number.isFinite(P.receipt_exchange_rate) && P.receipt_exchange_rate > 0) {
+    } else if (Number.isFinite(P.receipt_exchange_rate) && P.receipt_exchange_rate >= 1e-6 && P.receipt_exchange_rate <= 1e6) {
       rate = P.receipt_exchange_rate;
       fxSource = 'receipt';
       rateProvider = 'receipt';

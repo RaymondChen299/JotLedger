@@ -45,16 +45,19 @@ jobs:
         env:
           SIGNING_SERVER_URL: ${{ secrets.SIGNING_SERVER_URL }}
           ROUTINEHUB_API_KEY: ${{ secrets.ROUTINEHUB_API_KEY }}
+          SIGN_MODE: ${{ inputs.sign_mode }}
         run: |
           set -euo pipefail
-          python3 shortcuts/build_shortcuts.py --out dist/shortcuts --sign "${{ inputs.sign_mode }}"
+          python3 shortcuts/build_shortcuts.py --out dist/shortcuts --sign "$SIGN_MODE"
 
       - name: Verify outputs & checksums
+        env:
+          SIGN_MODE: ${{ inputs.sign_mode }}
         run: |
           set -euo pipefail
           ls -lh dist/shortcuts/
           cat dist/shortcuts/SHA256SUMS.txt
-          if [[ "${{ inputs.sign_mode }}" == "remote" ]]; then
+          if [[ "$SIGN_MODE" == "remote" ]]; then
             for f in dist/shortcuts/*.shortcut; do
               magic=$(head -c 4 "$f")
               if [[ "$magic" != "AEA1" ]]; then
@@ -68,9 +71,11 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag }}"
+          TAG="$RELEASE_TAG"
           if [[ -z "$TAG" ]]; then
             TAG="shortcuts-$(date -u +%Y.%m.%d)-${GITHUB_SHA::7}"
           fi
@@ -81,7 +86,7 @@ jobs:
           本发布包内的 `.shortcut` 文件**不含任何硬编码密钥或私人域名**，采用苹果原生 **导入问题（Import Questions）** + **iCloud Drive 持久化配置**（`iCloud Drive/Shortcuts/JotLedger/config.json`），两个快捷指令共享同一份配置，后续升级覆盖导入不会丢失已保存的密钥。
 
           ### 包含文件
-          1. **`记个账 JotLedger.shortcut`**（vCard Menu 主菜单：拍小票 / 语音快记 / 文本快记 / 查看 AI 额度 / 更新连接配置）
+          1. **`记个账 JotLedger.shortcut`**（vCard Menu 主菜单：拍小票 / 语音快记 / 文本快记 / 查看 AI 额度 / 续期 API Token / 更新连接配置）
           2. **`记个账 Apple Pay 自动记账.shortcut`**（钱包交易静默自动化）
           3. **`sign_on_mac.sh`**（当以 `none` 模式发布时附带：在已登录 iCloud 的 Mac 终端一行执行即可生成 Apple `AEA1` 签名文件）
           4. **`SHA256SUMS.txt`**：文件完整性校验值
@@ -91,9 +96,9 @@ jobs:
           - 首次导入按弹窗依次粘贴你的 JotLedger 域名、API Token 及可选 Cloudflare Access Service Token，之后自动持久保存到 `iCloud Drive/Shortcuts/JotLedger/config.json`。
           EOF
 
-          PRERELEASE_FLAG=""
-          if [[ "${{ inputs.prerelease }}" == "true" ]]; then
-            PRERELEASE_FLAG="--prerelease"
+          PRERELEASE_ARGS=()
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            PRERELEASE_ARGS=(--prerelease)
           fi
 
           ASSETS=(dist/shortcuts/*.shortcut dist/shortcuts/SHA256SUMS.txt)
@@ -105,4 +110,4 @@ jobs:
             "${ASSETS[@]}" \
             --title "JotLedger iOS Shortcuts ($TAG)" \
             --notes-file dist/shortcuts/RELEASE_NOTES.md \
-            $PRERELEASE_FLAG
+            "${PRERELEASE_ARGS[@]}"

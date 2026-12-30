@@ -159,7 +159,7 @@ async function recurringCrud(ctx, id) {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`
     ).bind(rid, user.id, r.name, r.kind, r.merchant, r.amount_cents, r.currency, r.account_id, r.category_id, r.schedule_type,
       r.day_of_month, r.day_of_week, r.interval_days, r.next_run_date, r.auto_post, r.enabled, r.notes, now, now).run();
-    const row = await db.prepare('SELECT * FROM recurring_rules WHERE id = ?').bind(rid).first();
+    const row = await db.prepare('SELECT * FROM recurring_rules WHERE id = ? AND user_id = ?').bind(rid, user.id).first();
     return json({ rule: view(row) }, 201);
   }
   if (id) {
@@ -176,7 +176,7 @@ async function recurringCrud(ctx, id) {
          WHERE id=? AND user_id=?`
       ).bind(r.name, r.kind, r.merchant, r.amount_cents, r.currency, r.account_id, r.category_id, r.schedule_type,
         r.day_of_month, r.day_of_week, r.interval_days, r.next_run_date, r.auto_post, r.enabled, r.notes, nowIso(), id, user.id).run();
-      return json({ rule: view(await db.prepare('SELECT * FROM recurring_rules WHERE id = ?').bind(id).first()) });
+      return json({ rule: view(await db.prepare('SELECT * FROM recurring_rules WHERE id = ? AND user_id = ?').bind(id, user.id).first()) });
     }
     if (m === 'DELETE') {
       await db.prepare('DELETE FROM recurring_rules WHERE id = ? AND user_id = ?').bind(id, user.id).run();

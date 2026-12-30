@@ -184,12 +184,12 @@ export async function requireStepUp(ctx, body = {}) {
     const check = await verifyUserPasscode(ctx.env, ctx.user.id, inlinePasscode);
     if (!check.configured) {
       throw new HttpError(403, '请先在设置页配置高危操作二步验证密码', {
-        stepup_required: true, methods: cfg.methods, passcode_configured: false,
+        code: 'STEPUP_REQUIRED', stepup_required: true, methods: cfg.methods, passcode_configured: false,
       });
     }
     if (!check.ok) {
       throw new HttpError(403, '二步验证密码错误', {
-        stepup_required: true, methods: cfg.methods, passcode_configured: true, remaining_attempts: check.remaining_attempts,
+        code: 'STEPUP_REQUIRED', stepup_required: true, methods: cfg.methods, passcode_configured: true, remaining_attempts: check.remaining_attempts,
       });
     }
     return { required: true, verified: true, method: 'passcode' };
@@ -199,6 +199,7 @@ export async function requireStepUp(ctx, body = {}) {
     ? '管理员已开启高危操作二步验证，请先在设置页设置二步验证密码'
     : '该高危操作需要完成二步验证';
   throw new HttpError(403, msg, {
+    code: 'STEPUP_REQUIRED',
     stepup_required: true,
     methods: cfg.methods,
     passcode_configured: passcodeConfigured,
@@ -259,7 +260,13 @@ export async function handleStepUpRoutes(ctx) {
          ON CONFLICT (user_id) DO UPDATE SET passcode_hash = excluded.passcode_hash,
            failed_attempts = 0, locked_until = NULL, updated_at = excluded.updated_at`
       ).bind(user.id, hash, nowIso()).run();
-      return json({ ok: true, stepup: await getStepUpStatus(request, env, user) });
+      const status = await getStepUpStatus(request, env, user);
+      status.stepup_active = false;
+      status.stepup_method = null;
+      status.stepup_expires_at = null;
+      const res = json({ ok: true, stepup: status });
+      res.headers.append('Set-Cookie', stepUpCookieHeader('', url, 0));
+      return res;
     }
     if (m === 'DELETE') {
       const body = await readJson(request).catch(() => ({}));

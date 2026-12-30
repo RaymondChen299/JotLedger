@@ -97,6 +97,8 @@ body {
 .daylabel { font-size: 13px; color: var(--muted); margin: 14px 4px 6px; display: flex; justify-content: space-between; }
 .badge { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 8px; background: var(--warn); color: #fff; margin-left: 6px; vertical-align: middle; }
 .badge.gray { background: var(--muted); }
+.badge.ok { background: var(--income); }
+.badge.danger { background: var(--expense); }
 .badge.reimb-pending { background: #d98a00; }
 .badge.reimb-auto { background: #0f8a9d; }
 .badge.reimb-manual { background: #2e9e4f; }

@@ -3,7 +3,7 @@
 export const QUEUE_KEY = 'jotledger_offline_queue_v1';
 export const MAX_QUEUE = 50;
 const ENDPOINTS = ['/api/ingest', '/api/transactions'];
-const SECRET_KEY = /token|secret|password|passphrase|authorization|api_?key/i;
+const SECRET_KEY = /token|secret|password|passphrase|passcode|authorization|api_?key/i;
 
 let store = null;
 let currentUserId = null;

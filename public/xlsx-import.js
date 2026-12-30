@@ -6,7 +6,10 @@
   const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
   const PACKAGE_REL = 'http://schemas.openxmlformats.org/package/2006/relationships';
   const MAX_FILE_BYTES = 25 * 1024 * 1024;
-  const MAX_UNPACKED_BYTES = 100 * 1024 * 1024;
+  const MAX_ENTRY_UNPACKED_BYTES = 30 * 1024 * 1024;
+  const MAX_UNPACKED_BYTES = 60 * 1024 * 1024;
+  const MAX_ENTRIES = 500;
+  const ZIP_TOO_LARGE_MSG = 'Excel 解压后的内容过大';
 
   function fail(message) { throw new Error(message); }
 
@@ -31,24 +34,85 @@
     return Math.max(0, n - 1);
   }
 
-  async function unzip(file) {
-    if (file.size > MAX_FILE_BYTES) fail('Excel 文件过大（最多 25 MB）');
+  async function inflateBounded(compressed, maxEntryBytes, maxRemainingTotal) {
+    if (typeof DecompressionStream === 'undefined') {
+      fail('当前浏览器不支持读取 XLSX；请在较新的 Safari、Chrome 或 Edge 中打开');
+    }
+    const entryCap = Math.max(0, Math.min(maxEntryBytes, maxRemainingTotal));
+    const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    const reader = stream.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || !value.byteLength) continue;
+        total += value.byteLength;
+        if (total > entryCap) {
+          await reader.cancel().catch(() => {});
+          fail(ZIP_TOO_LARGE_MSG);
+        }
+        chunks.push(value);
+      }
+    } catch (e) {
+      await reader.cancel().catch(() => {});
+      if (e && e.message === ZIP_TOO_LARGE_MSG) throw e;
+      fail('Excel 压缩格式无法读取；请在较新的浏览器中重试');
+    }
+    const out = new Uint8Array(total);
+    let pos = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, pos);
+      pos += chunk.byteLength;
+    }
+    return out;
+  }
+
+  async function unzip(file, opts = {}) {
+    const maxFileBytes = opts.maxFileBytes ?? MAX_FILE_BYTES;
+    const maxEntryBytes = opts.maxEntryBytes ?? MAX_ENTRY_UNPACKED_BYTES;
+    const maxUnpackedBytes = opts.maxUnpackedBytes ?? MAX_UNPACKED_BYTES;
+    const maxEntries = opts.maxEntries ?? MAX_ENTRIES;
+
+    if (file.size > maxFileBytes) fail('Excel 文件过大（最多 25 MB）');
     const buffer = await file.arrayBuffer();
+    if (buffer.byteLength > maxFileBytes) fail('Excel 文件过大（最多 25 MB）');
+    if (buffer.byteLength < 22) fail('不是有效的 XLSX/ZIP 文件');
     const view = new DataView(buffer);
     const bytes = new Uint8Array(buffer);
     let end = -1;
-    for (let p = Math.max(0, bytes.length - 65557); p <= bytes.length - 22; p++) {
-      if (view.getUint32(p, true) === 0x06054b50) end = p;
+    const minEocd = Math.max(0, bytes.length - 65557);
+    for (let p = bytes.length - 22; p >= minEocd; p--) {
+      if (view.getUint32(p, true) === 0x06054b50) {
+        const commentLen = view.getUint16(p + 20, true);
+        if (p + 22 + commentLen === bytes.length) {
+          end = p;
+          break;
+        }
+      }
     }
     if (end < 0) fail('不是有效的 XLSX/ZIP 文件');
-    const count = view.getUint16(end + 10, true);
-    const directoryOffset = view.getUint32(end + 16, true);
-    if (count > 10000) fail('Excel 文件包含过多内部文件');
 
+    const diskNo = view.getUint16(end + 4, true);
+    const cdDisk = view.getUint16(end + 6, true);
+    const countOnDisk = view.getUint16(end + 8, true);
+    const count = view.getUint16(end + 10, true);
+    const directorySize = view.getUint32(end + 12, true);
+    const directoryOffset = view.getUint32(end + 16, true);
+    if (diskNo !== 0 || cdDisk !== 0 || countOnDisk !== count) fail('暂不支持分卷压缩的 Excel 文件');
+    if (count === 0xffff || directorySize === 0xffffffff || directoryOffset === 0xffffffff) fail('暂不支持 ZIP64 格式的 Excel 文件');
+    if (count > maxEntries) fail(`Excel 文件包含过多内部文件（最多 ${maxEntries} 个）`);
+    if (directoryOffset > end || directorySize > end - directoryOffset) fail('Excel 文件目录越界或已损坏');
+
+    const directoryEnd = directoryOffset + directorySize;
     const files = new Map();
+    const decoder = new TextDecoder();
     let offset = directoryOffset;
     let unpackedTotal = 0;
+
     for (let i = 0; i < count; i++) {
+      if (offset + 46 > directoryEnd) fail('Excel 文件目录损坏');
       if (view.getUint32(offset, true) !== 0x02014b50) fail('Excel 文件目录损坏');
       const flags = view.getUint16(offset + 8, true);
       const method = view.getUint16(offset + 10, true);
@@ -58,28 +122,43 @@
       const extraLength = view.getUint16(offset + 30, true);
       const commentLength = view.getUint16(offset + 32, true);
       const localOffset = view.getUint32(offset + 42, true);
-      const name = new TextDecoder().decode(bytes.subarray(offset + 46, offset + 46 + nameLength));
-      offset += 46 + nameLength + extraLength + commentLength;
+      if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localOffset === 0xffffffff) {
+        fail('暂不支持 ZIP64 格式的 Excel 文件');
+      }
+      const nextOffset = offset + 46 + nameLength + extraLength + commentLength;
+      if (nextOffset > directoryEnd) fail('Excel 文件目录项越界');
+      const name = decoder.decode(bytes.subarray(offset + 46, offset + 46 + nameLength));
+      offset = nextOffset;
       if (!name || name.endsWith('/')) continue;
       if (flags & 1) fail('带密码的 Excel 文件无法导入');
-      unpackedTotal += uncompressedSize;
-      if (unpackedTotal > MAX_UNPACKED_BYTES) fail('Excel 解压后的内容过大');
+
+      if (localOffset + 30 > directoryOffset) fail('Excel 文件数据偏移越界');
       if (view.getUint32(localOffset, true) !== 0x04034b50) fail('Excel 文件数据损坏');
+      const localMethod = view.getUint16(localOffset + 8, true);
+      if (localMethod !== method) fail('Excel 文件压缩方式不匹配');
       const localNameLength = view.getUint16(localOffset + 26, true);
       const localExtraLength = view.getUint16(localOffset + 28, true);
+      const localNameStart = localOffset + 30;
+      const localNameEnd = localNameStart + localNameLength;
+      if (localNameEnd > directoryOffset) fail('Excel 文件名越界');
+      const localName = decoder.decode(bytes.subarray(localNameStart, localNameEnd));
+      if (localName !== name) fail('Excel 文件名不匹配');
       const start = localOffset + 30 + localNameLength + localExtraLength;
+      if (start > directoryOffset || start + compressedSize > directoryOffset) fail('Excel 文件压缩数据越界');
+
       const compressed = bytes.subarray(start, start + compressedSize);
+      const remainingBudget = maxUnpackedBytes - unpackedTotal;
       let content;
-      if (method === 0) content = compressed.slice();
-      else if (method === 8) {
-        if (typeof DecompressionStream === 'undefined') fail('当前浏览器不支持读取 XLSX；请在较新的 Safari、Chrome 或 Edge 中打开');
-        try {
-          const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-          content = new Uint8Array(await new Response(stream).arrayBuffer());
-        } catch {
-          fail('Excel 压缩格式无法读取；请在较新的浏览器中重试');
-        }
+      if (method === 0) {
+        if (compressed.byteLength > maxEntryBytes || compressed.byteLength > remainingBudget) fail(ZIP_TOO_LARGE_MSG);
+        content = compressed.slice();
+      } else if (method === 8) {
+        if (uncompressedSize > maxEntryBytes || uncompressedSize > remainingBudget) fail(ZIP_TOO_LARGE_MSG);
+        content = await inflateBounded(compressed, maxEntryBytes, remainingBudget);
       } else fail(`暂不支持 Excel 压缩方式 ${method}`);
+
+      unpackedTotal += content.byteLength;
+      if (unpackedTotal > maxUnpackedBytes) fail(ZIP_TOO_LARGE_MSG);
       files.set(name.replace(/^\//, ''), content);
     }
     return files;
@@ -176,5 +255,11 @@
     return sheets;
   }
 
-  window.JotLedgerXlsx = { read };
+  const target = typeof window !== 'undefined' ? window : globalThis;
+  target.JotLedgerXlsx = {
+    read,
+    unzip,
+    inflateBounded,
+    LIMITS: { MAX_FILE_BYTES, MAX_ENTRY_UNPACKED_BYTES, MAX_UNPACKED_BYTES, MAX_ENTRIES },
+  };
 })();

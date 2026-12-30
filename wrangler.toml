@@ -39,3 +39,8 @@ STEPUP_PASSCODE_ENABLED = "false"
 STEPUP_ENTRA_MFA_ENABLED = "false"
 STEPUP_ENTRA_REQUIRE_MFA_CLAIM = "false"
 STEPUP_TTL_SECONDS = "300"
+# API token lifecycle & optional Notifybot webhook settings (configure secret via `wrangler secret put NOTIFYBOT_WEBHOOK_SECRET`).
+TOKEN_TTL_DAYS = "180"
+TOKEN_RENEW_WINDOW_DAYS = "60"
+# NOTIFYBOT_URL = "https://notify.example.com"
+# NOTIFYBOT_CHANNELS = "tg,wx"

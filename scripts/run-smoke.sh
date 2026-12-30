@@ -19,6 +19,8 @@ echo "==> applying migrations to ephemeral DB ($TMP_DIR)"
 CI=true wrangler d1 migrations apply jotledger_d1 --local --persist-to "$TMP_DIR" --config "$CONFIG" >"$TMP_DIR/migrate.log" 2>&1 \
   || { cat "$TMP_DIR/migrate.log"; exit 1; }
 grep -q "0006_stepup_auth.sql" "$TMP_DIR/migrate.log" || { echo "0006 migration missing"; cat "$TMP_DIR/migrate.log"; exit 1; }
+grep -q "0007_token_lifecycle.sql" "$TMP_DIR/migrate.log" || { echo "0007 migration missing"; cat "$TMP_DIR/migrate.log"; exit 1; }
+grep -q "0008_session_version.sql" "$TMP_DIR/migrate.log" || { echo "0008 migration missing"; cat "$TMP_DIR/migrate.log"; exit 1; }
 
 echo "==> starting wrangler dev on port $PORT (default mode)"
 wrangler dev --local --persist-to "$TMP_DIR" --config "$CONFIG" --port "$PORT" \

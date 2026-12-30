@@ -19,16 +19,15 @@ async function http(path, { method = 'GET', body, token, cookie } = {}) {
   return { status: res.status, data, text, setCookie };
 }
 
-const tokenRes = await http('/api/tokens', { method: 'POST', body: { name: 'stepup-smoke' } });
-const T = tokenRes.data.token;
-ok(!!T && T.startsWith('jgz_'), 'stepup setup: API token created');
-
 // 1. Initial status with STEPUP_PASSCODE_ENABLED=true
 let r = await http('/api/settings/stepup');
 ok(r.status === 200 && r.data.stepup.stepup_required === true && r.data.stepup.passcode_enabled === true && r.data.stepup.passcode_configured === false && r.data.stepup.stepup_active === false, '1) stepup status shows passcode_enabled & unconfigured');
-ok((await http('/api/settings/stepup', { token: T })).status === 403, '1) Bearer API token cannot query stepup settings');
 
 // 2. High-risk actions blocked before passcode configured (even if legacy confirm: DELETE_MY_DATA is sent)
+r = await http('/api/tokens', { method: 'POST', body: { name: 'stepup-blocked' } });
+ok(r.status === 403 && r.data.stepup_required === true && r.data.code === 'STEPUP_REQUIRED', '2) POST /api/tokens blocked (403 STEPUP_REQUIRED) before stepup');
+r = await http('/api/export/database');
+ok(r.status === 403 && r.data.stepup_required === true && r.data.code === 'STEPUP_REQUIRED', '2) GET /api/export/database blocked (403 STEPUP_REQUIRED) before stepup');
 r = await http('/api/settings/wipe', { method: 'POST', body: { confirm: 'DELETE_MY_DATA' } });
 ok(r.status === 403 && r.data.stepup_required === true, '2) wipe blocked (403) when stepup required & not verified');
 r = await http('/api/export/vault', { method: 'POST', body: { include_ledger: false } });
@@ -37,14 +36,25 @@ r = await http('/api/settings/ai', { method: 'PUT', body: { gemini_api_key: 'AIz
 ok(r.status === 403 && r.data.stepup_required === true, '2) AI key write blocked (403) before stepup');
 
 // 3. Passcode validation & initial setup
-ok((await http('/api/settings/stepup/passcode', { method: 'PUT', token: T, body: { passcode: 'ValidPass123!' } })).status === 403, '3) Bearer token cannot set passcode');
 ok((await http('/api/settings/stepup/passcode', { method: 'PUT', body: { passcode: 'short' } })).status === 400, '3) short passcode (<8 chars) rejected (400)');
 r = await http('/api/settings/stepup/passcode', { method: 'PUT', body: { passcode: 'Passcode-Alpha-1!' } });
 ok(r.status === 200 && r.data.ok === true && r.data.stepup.passcode_configured === true, '3) initial passcode configured');
 
+// Now create a token using inline step-up passcode and verify token restrictions & rotation
+const tokenRes = await http('/api/tokens', { method: 'POST', body: { name: 'stepup-smoke', stepup_passcode: 'Passcode-Alpha-1!' } });
+const T = tokenRes.data.token;
+const tokenId = tokenRes.data.id;
+ok(tokenRes.status === 201 && !!T && T.startsWith('jgz_'), '3) POST /api/tokens succeeds (201) with inline stepup_passcode');
+ok((await http('/api/settings/stepup', { token: T })).status === 403, '3) Bearer API token cannot query stepup settings');
+ok((await http('/api/settings/stepup/passcode', { method: 'PUT', token: T, body: { passcode: 'ValidPass123!' } })).status === 403, '3) Bearer token cannot set passcode');
+r = await http(`/api/tokens/${tokenId}/rotate`, { method: 'POST', body: {} });
+ok(r.status === 403 && r.data.stepup_required === true && r.data.code === 'STEPUP_REQUIRED', '3) POST /api/tokens/:id/rotate blocked (403 STEPUP_REQUIRED) without stepup');
+r = await http(`/api/tokens/${tokenId}/rotate`, { method: 'POST', body: { stepup_passcode: 'Passcode-Alpha-1!' } });
+ok(r.status === 200 && !!r.data.token && r.data.replaced_token_id === tokenId, '3) POST /api/tokens/:id/rotate succeeds (200) with inline stepup_passcode');
+
 // 4. Wrong passcode rejected; inline passcode succeeds without DELETE_MY_DATA; non-key AI settings unaffected
-r = await http('/api/settings/ai', { method: 'PUT', body: { quota_limit: 60 } });
-ok(r.status === 200 && r.data.settings && r.data.settings.quota_limit === 60, '4) non-key AI settings update succeeds without stepup');
+r = await http('/api/settings/ai', { method: 'PUT', body: { quota_limit: 40 } });
+ok(r.status === 200 && r.data.settings && r.data.settings.quota_limit === 40, '4) non-key AI settings update succeeds without stepup');
 r = await http('/api/export/vault', { method: 'POST', body: { include_ledger: false, stepup_passcode: 'WrongPasscode!' } });
 ok(r.status === 403 && r.data.remaining_attempts === 4, '4) wrong inline passcode rejected (403) & decrements attempts');
 r = await http('/api/export/personal-vault', { method: 'POST', body: { include_ledger: false } });
@@ -67,12 +77,23 @@ ok(r.status === 200 && r.data.settings && r.data.settings.has_user_key === false
 r = await http('/api/settings/wipe', { method: 'POST', body: { stepup_passcode: 'Passcode-Alpha-1!', reseed_defaults: true } });
 ok(r.status === 200 && r.data.ok === true, '4) valid inline passcode unlocks wipe WITHOUT DELETE_MY_DATA');
 
-// 5. Verify endpoint issues signed HttpOnly jgz_stepup cookie that unlocks high-risk actions
+// 5. Verify endpoint issues signed HttpOnly jgz_stepup cookie that unlocks high-risk actions (incl. DB export/import)
 r = await http('/api/auth/stepup/verify', { method: 'POST', body: { passcode: 'Passcode-Alpha-1!' } });
 const cookiePair = r.setCookie.split(';')[0];
 ok(r.status === 200 && r.data.ok === true && r.data.cookie_issued === true && cookiePair.startsWith('jgz_stepup='), '5) /api/auth/stepup/verify issues jgz_stepup cookie');
 r = await http('/api/settings/stepup', { cookie: cookiePair });
 ok(r.status === 200 && r.data.stepup.stepup_active === true && r.data.stepup.stepup_method === 'passcode', '5) /api/settings/stepup reports active cookie');
+r = await http('/api/export/database');
+ok(r.status === 403 && r.data.stepup_required === true && r.data.code === 'STEPUP_REQUIRED', '5) GET /api/export/database blocked (403 STEPUP_REQUIRED) without cookie');
+r = await http('/api/export/database', { cookie: cookiePair });
+const exportedDb = r.data;
+ok(r.status === 200 && exportedDb && exportedDb.format === 'jotledger-db-v1', '5) GET /api/export/database succeeds (200) with jgz_stepup cookie');
+r = await http('/api/import/database', { method: 'POST', body: { ...exportedDb, preview: true } });
+ok(r.status === 200 && r.data.preview === true, '5) POST /api/import/database preview allowed without stepup');
+r = await http('/api/import/database', { method: 'POST', body: exportedDb });
+ok(r.status === 403 && r.data.stepup_required === true && r.data.code === 'STEPUP_REQUIRED', '5) POST /api/import/database restore blocked (403 STEPUP_REQUIRED) without stepup');
+r = await http('/api/import/database', { method: 'POST', cookie: cookiePair, body: exportedDb });
+ok(r.status === 200 && r.data.ok === true, '5) POST /api/import/database restore succeeds (200) with jgz_stepup cookie');
 r = await http('/api/settings/wipe', { method: 'POST', cookie: cookiePair, body: { reseed_defaults: true } });
 ok(r.status === 200 && r.data.ok === true, '5) wipe succeeds with jgz_stepup cookie (no passcode or DELETE_MY_DATA needed)');
 
@@ -81,7 +102,7 @@ ok((await http('/api/settings/stepup/passcode', { method: 'PUT', body: { passcod
 r = await http('/api/settings/stepup/passcode', { method: 'PUT', body: { current_passcode: 'Wrong-Current!', passcode: 'Passcode-Beta-2!' } });
 ok(r.status === 403 && r.data.remaining_attempts === 4, '6) wrong current_passcode returns 403 with remaining_attempts');
 r = await http('/api/settings/stepup/passcode', { method: 'PUT', body: { current_passcode: 'Passcode-Alpha-1!', passcode: 'Passcode-Beta-2!' } });
-ok(r.status === 200 && r.data.ok === true, '6) changing passcode with current_passcode succeeds');
+ok(r.status === 200 && r.data.ok === true && r.data.stepup.stepup_active === false && /jgz_stepup=.*Max-Age=0/i.test(r.setCookie), '6) changing passcode succeeds and clears jgz_stepup cookie (L2)');
 r = await http('/api/settings/stepup/passcode', { method: 'DELETE', body: { current_passcode: 'Passcode-Beta-2!' } });
 ok(r.status === 200 && r.data.ok === true && r.data.stepup.passcode_configured === false && /Max-Age=0/i.test(r.setCookie), '6) deleting passcode clears DB row & jgz_stepup cookie');
 r = await http('/api/settings/stepup/passcode', { method: 'PUT', body: { passcode: 'Passcode-Gamma-3!' } });

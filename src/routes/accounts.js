@@ -561,14 +561,14 @@ async function budgets(ctx, id) {
     if (existing) {
       await db.prepare('UPDATE budgets SET limit_cents=?, currency=?, updated_at=? WHERE id=? AND user_id=?')
         .bind(limit, currency, now, existing.id, user.id).run();
-      return json({ budget: await db.prepare('SELECT * FROM budgets WHERE id = ?').bind(existing.id).first() });
+      return json({ budget: await db.prepare('SELECT * FROM budgets WHERE id = ? AND user_id = ?').bind(existing.id, user.id).first() });
     }
     const bid = uuid();
     await db.prepare(
       `INSERT INTO budgets (id, user_id, category_id, period, limit_cents, currency, created_at, updated_at)
        VALUES (?, ?, ?, 'monthly', ?, ?, ?, ?)`
     ).bind(bid, user.id, categoryId, limit, currency, now, now).run();
-    return json({ budget: await db.prepare('SELECT * FROM budgets WHERE id = ?').bind(bid).first() }, 201);
+    return json({ budget: await db.prepare('SELECT * FROM budgets WHERE id = ? AND user_id = ?').bind(bid, user.id).first() }, 201);
   }
   if (id) {
     const row = await db.prepare('SELECT * FROM budgets WHERE id = ? AND user_id = ?').bind(id, user.id).first();
@@ -582,7 +582,7 @@ async function budgets(ctx, id) {
       if (!isCurrencyCode(currency)) throw new HttpError(400, 'invalid currency');
       await db.prepare('UPDATE budgets SET limit_cents=?, currency=?, updated_at=? WHERE id=? AND user_id=?')
         .bind(limit ?? row.limit_cents, currency, nowIso(), id, user.id).run();
-      return json({ budget: await db.prepare('SELECT * FROM budgets WHERE id = ?').bind(id).first() });
+      return json({ budget: await db.prepare('SELECT * FROM budgets WHERE id = ? AND user_id = ?').bind(id, user.id).first() });
     }
     if (m === 'DELETE') {
       await db.prepare('DELETE FROM budgets WHERE id = ? AND user_id = ?').bind(id, user.id).run();

@@ -169,6 +169,16 @@ def render_icon_png(
                 tooth = 0.78 + 0.15 * (1.0 if math.cos(8 * ang) > 0.25 else 0.0)
                 if 0.34 <= r <= tooth:
                     fg_alpha = 248
+            elif glyph == "refresh":
+                # Circular refresh arrow (ring arc + arrowhead)
+                r = math.hypot(nx, ny)
+                ang = math.atan2(ny, nx)  # [-pi, pi]
+                in_arc = 0.44 <= r <= 0.72 and not (-0.85 <= ang <= -0.10)
+                # Arrowhead pointing clockwise near top-right (ang ~ -0.10)
+                ax, ay = nx - 0.56, ny + 0.28
+                in_arrow = (-0.28 <= ax <= 0.22) and (-0.24 <= ay <= 0.26) and (ax + ay <= 0.20) and (ax - ay <= 0.24)
+                if in_arc or in_arrow:
+                    fg_alpha = 248
 
             if fg_alpha > 0:
                 col = _blend(col, (255, 255, 255, fg_alpha))
@@ -659,6 +669,12 @@ def _build_vcard_menu_text() -> str:
             render_icon_png((14, 165, 233), (2, 132, 199), "chart"),
         ),
         (
+            "续期 API Token",
+            "临近到期（60天内）一键刷新 180 天 Token 并同步 iCloud",
+            "renew",
+            render_icon_png((20, 184, 166), (13, 148, 136), "refresh"),
+        ),
+        (
             "更新连接配置",
             "轮换 API Token / Access 密钥并同步 iCloud",
             "config",
@@ -800,7 +816,60 @@ def build_main_hub_shortcut() -> dict[str, Any]:
     b.add("is.workflow.actions.openurl", {"WFInput": token_string([var_ref("base_url")])})
     b.if_end(gid_usage)
 
-    # ---- Branch 5: config ----
+    # ---- Branch 5: renew ----
+    gid_renew = b.if_start(action_ref, condition=4, compare_str="renew")
+    renew_resp_uid = b.post_json(
+        [var_ref("base_url"), "/api/tokens/renew"],
+        _auth_headers(),
+        [],
+        custom_output="RenewResp",
+    )
+    new_tok_uid = b.get_dict_value(out_ref(renew_resp_uid, "RenewResp"), "token", "RenewedToken")
+    gid_renew_ok = b.if_start(out_ref(new_tok_uid, "RenewedToken"), condition=100)
+    new_exp_uid = b.get_dict_value(out_ref(renew_resp_uid, "RenewResp"), "expires_at", "RenewedExpiresAt")
+    b.set_var("api_token", out_ref(new_tok_uid, "RenewedToken"))
+    renewed_dict = b.dictionary(
+        [
+            dict_text_item("base_url", [var_ref("base_url")]),
+            dict_text_item("api_token", [out_ref(new_tok_uid, "RenewedToken")]),
+            dict_text_item("cf_client_id", [var_ref("cf_client_id")]),
+            dict_text_item("cf_client_secret", [var_ref("cf_client_secret")]),
+        ],
+        custom_output="RenewedConfigDict",
+    )
+    b.save_file(out_ref(renewed_dict, "RenewedConfigDict"), "JotLedger/config.json", overwrite=True)
+    b.notify(
+        "✅ API Token 已续期",
+        [
+            "新 180 天 Token 已同步至 iCloud Drive/Shortcuts/JotLedger/config.json\n新到期时间：",
+            out_ref(new_exp_uid, "RenewedExpiresAt"),
+        ],
+    )
+    b.if_else(gid_renew_ok)
+    renew_days_uid = b.get_dict_value(out_ref(renew_resp_uid, "RenewResp"), "days_remaining", "RenewDaysLeft")
+    renew_err_uid = b.get_dict_value(out_ref(renew_resp_uid, "RenewResp"), "error", "RenewError")
+    gid_has_days = b.if_start(out_ref(renew_days_uid, "RenewDaysLeft"), condition=100)
+    b.notify(
+        "ℹ️ 暂无需续期 · JotLedger",
+        [
+            "当前 Token 距离到期还有 ",
+            out_ref(renew_days_uid, "RenewDaysLeft"),
+            " 天（剩余 60 天内可一键续期）。",
+        ],
+    )
+    b.if_else(gid_has_days)
+    b.notify(
+        "记个账 · Token 续期失败",
+        [
+            out_ref(renew_err_uid, "RenewError"),
+            "\n若 Token 已过期或失效，请在网页设置页轮换或新建 Token，再运行「更新连接配置」。",
+        ],
+    )
+    b.if_end(gid_has_days)
+    b.if_end(gid_renew_ok)
+    b.if_end(gid_renew)
+
+    # ---- Branch 6: config ----
     gid_cfg = b.if_start(action_ref, condition=4, compare_str="config")
     new_base = b.ask_input("更新 JotLedger 服务地址", default=[var_ref("base_url")], custom_output="NewBaseUrl")
     new_tok = b.ask_input("更新 JotLedger API Token", default=[var_ref("api_token")], custom_output="NewApiToken")
